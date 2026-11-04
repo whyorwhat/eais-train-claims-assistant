@@ -5,6 +5,8 @@ You write the code of each function below. The two functions that setup() and so
 runs as it is and files no claim. The other two raise NotImplementedError until you write them.
 """
 
+from rule_search import RuleSearch, build_rule_index as _build_rule_index
+
 
 def setup(tools):
     # We call setup(tools) once per run, before the first request, in a process of its own.
@@ -19,7 +21,13 @@ def solve(request_text, tools):
 
 def build_rule_index(tools):
     # Your search over the rule documents: you build it here, in setup(), and save it in tools.cache_dir.
-    pass
+    return _build_rule_index(tools)
+
+
+def search_rules(tools, query, company=None, top_k=5):
+    """Load the cached index and return relevant rule passages."""
+    index = RuleSearch(tools.cache_dir)
+    return index.search(query, company=company, top_k=top_k)
 
 
 def tool_definitions():
