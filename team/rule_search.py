@@ -5,16 +5,17 @@ Returned offsets refer to the original document text (Python character offsets).
 """
 
 import bisect
-from collections import Counter, defaultdict
 import json
-import math
 from pathlib import Path
 import re
 import unicodedata
 
+import numpy as np
+from rank_bm25 import BM25Okapi
+
 
 INDEX_FILE = "rule_index.json"
-INDEX_VERSION = 1
+INDEX_VERSION = 2
 
 
 def normalize(text):
@@ -97,27 +98,13 @@ def build_rule_index(tools):
         # split the document
         chunks.extend(document_chunks(document))
 
-    # map each word to the chunks that contain it, so the search is fast
-    postings = defaultdict(list)
-    lengths = []
-    for index, chunk in enumerate(chunks):
-        words = tokenize(chunk["title"] + " " + chunk["section"] + " " + chunk["text"])
-        lengths.append(len(words))  # record chunk's word count: b,25 uses this to avoid favoring long chunks
-        # record which chunk contain the word and how many times the word appear in that chunk
-        for word, count in Counter(words).items():
-            postings[word].append([index, count])
-        # result will look like this:
-        # postings = {
-        #   "refund":  [[3, 2], [17, 1]],   # chunk 3 has "refund" twice, chunk 17 once
-        #   "delay":   [[3, 4], [5, 1], [17, 2]],
-        #   ...
-        # }
+    # tokenized corpus (one word list per chunk); rank_bm25 builds idf and lengths from it at load time
+    tokens = [tokenize(c["title"] + " " + c["section"] + " " + c["text"]) for c in chunks]
 
-    payload = {"version": INDEX_VERSION, 
+    payload = {"version": INDEX_VERSION,
                "document_count": len(listing["documents"]),
-               "chunks": chunks, 
-               "lengths": lengths, 
-               "postings": dict(postings)
+               "chunks": chunks,
+               "tokens": tokens,
                }
     path = Path(tools.cache_dir) / INDEX_FILE
     # Setup is the only place this file is written.
@@ -133,41 +120,38 @@ def build_rule_index(tools):
 class RuleSearch:
     def __init__(self, cache_dir):
         """
-        load the index from the cache directory and parse it
+        load the index from the cache directory and build the BM25 model from it
         """
         payload = json.loads((Path(cache_dir) / INDEX_FILE).read_text(encoding="utf-8"))
         if payload["version"] != INDEX_VERSION:
             raise ValueError("Rule index version changed: rerun setup")
         self.chunks = payload["chunks"]
-        self.lengths = payload["lengths"]
-        self.postings = payload["postings"]
-        self.average_length = sum(self.lengths) / max(1, len(self.lengths)) or 1
+        self.companies = [normalize(c["company"]) for c in self.chunks]
+        # BM25Okapi computes idf, chunk lengths and average length itself
+        self.bm25 = BM25Okapi(payload["tokens"], k1=1.5, b=0.75) if self.chunks else None
 
     def search(self, query, company=None, top_k=5):
-        """Return up to 10 passages. Company is an exact, accent-insensitive filter.
-
-        Omit company to also search laws and cross-border documents. Scores are
-        ranking values, not confidence estimates. No lexical match returns [].
         """
-        # force the range between 1-10
+        Rank rule passages against a keyword query using BM25
+        Return a list of at most top_k dicts, best first (ties go to the earlier chunk).
+        Each dict holds doc_id, company, title, language, section, start_char,
+        end_char, start_line, text and score. 
+        Passages with a score of 0 or below are omitted, and so are
+        passages from the same document that overlap an already selected, better
+        passage by more than 60% of the shorter one.
+        """
         top_k = max(1, min(10, int(top_k)))
-        # map chunk index to a running score
-        scores = defaultdict(float)
-        # total chunk count
-        n = len(self.chunks)
-
-        # score each query word (query is tokenized such as documents)
-        for word in set(tokenize(query)):   # set: word repeated in the query counts once
-            # calculate idf (rarity the word)
-            matches = self.postings.get(word, [])   # list of [chunk, count]
-            idf = math.log(1 + (n - len(matches) + 0.5) / (len(matches) + 0.5))
-            for index, frequency in matches:
-                if company and normalize(self.chunks[index]["company"]) != normalize(company):
-                    continue
-                denominator = frequency + 1.5 * (0.25 + 0.75 * self.lengths[index] / self.average_length)
-                scores[index] += idf * frequency * 2.5 / denominator
+        words = list(dict.fromkeys(tokenize(query)))  # repeated query words count once
+        if self.bm25 is None or not words:
+            return []
+        scores = np.asarray(self.bm25.get_scores(words), dtype=float)
+        if company:
+            wanted = normalize(company)
+            scores = np.where([c == wanted for c in self.companies], scores, 0.0)
+        # best first, ties to the lower index; chunks with no match (score <= 0) are dropped
+        order = sorted(np.flatnonzero(scores > 0), key=lambda i: (-scores[i], i))
         selected = []
-        for index in sorted(scores, key=lambda i: (-scores[i], i)):
+        for index in order:
             chunk = self.chunks[index]
             # Avoid filling the context with nearly identical overlapping windows.
             duplicate = False
@@ -180,7 +164,7 @@ class RuleSearch:
                     duplicate = True
                     break
             if not duplicate:
-                selected.append(dict(chunk, score=round(scores[index], 4)))
+                selected.append(dict(chunk, score=round(float(scores[index]), 4)))
             if len(selected) == top_k:
                 break
         return selected
