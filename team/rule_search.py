@@ -18,29 +18,48 @@ INDEX_VERSION = 1
 
 
 def normalize(text):
+    """
+    lowercase and strip accents (NFKD, then drop combining marks). 
+    """
     text = unicodedata.normalize("NFKD", str(text)).casefold()
     return "".join(c for c in text if not unicodedata.combining(c))
 
 
 def tokenize(text):
+    """
+    tokenize splits on non-word characters. 
+    For example: "Zürich" and "zurich" match, 
+    and make company filtering accent-insensitive.
+    """
     return re.findall(r"[^\W_]+", normalize(text))
 
 
 def document_chunks(document, size=2400, overlap=400):
-    """Overlap windows, preferring line boundaries; preserve exact source text."""
+    """
+    Cut one long document into overlapping pieces. Each
+    piece can be indexed and searched on its own.
+    size: window size (default 2400 characters)
+    """
     text = document["text"]
+    # char offset where each line begin
     line_starts = [0] + [m.end() for m in re.finditer(r"\n", text)]
+    # markdown heading (`# Title`)
     headings = [(m.start(), m.group(1).strip())
                 for m in re.finditer(r"^#{1,6}\s+(.+)$", text, re.MULTILINE)]
     heading_starts = [offset for offset, _ in headings]
     start = 0
     while start < len(text):
+        # pick window end
         end = min(start + size, len(text))
         if end < len(text):
             boundary = text.rfind("\n", start + size // 2, end)
             if boundary >= 0:
                 end = boundary + 1
+
+        # find last heading that starts at or before the chunk's start
         section = bisect.bisect_right(heading_starts, start) - 1
+
+        # emit chunks
         if text[start:end].strip():
             yield {
                 **{key: document[key] for key in ("doc_id", "company", "title", "language")},
@@ -49,6 +68,8 @@ def document_chunks(document, size=2400, overlap=400):
                 "start_line": bisect.bisect_right(line_starts, start),
                 "text": text[start:end],
             }
+
+        # slide forward with overlap
         if end == len(text):
             break
         next_start = max(start + 1, end - overlap)
@@ -57,34 +78,63 @@ def document_chunks(document, size=2400, overlap=400):
 
 
 def build_rule_index(tools):
+    """
+    Read all documents, cut them into chunks, build a lookup table,
+    save into JSON file. The generated file will be used for search.
+    """
+    # ask the tool layer all documents
     listing = tools.list_rule_documents()
     if "error" in listing:
         raise ValueError(listing["error"])
-    chunks = []
+    chunks = [] # all chunks from all docs go into this list
+    # for each document
     for metadata in listing["documents"]:
+        # get the full text
         document = tools.read_rule_document(metadata["doc_id"])
         if "error" in document:
             # Do not silently leave a company out of an apparently valid index.
             raise ValueError(document["error"])
+        # split the document
         chunks.extend(document_chunks(document))
+
+    # map each word to the chunks that contain it, so the search is fast
     postings = defaultdict(list)
     lengths = []
     for index, chunk in enumerate(chunks):
         words = tokenize(chunk["title"] + " " + chunk["section"] + " " + chunk["text"])
-        lengths.append(len(words))
+        lengths.append(len(words))  # record chunk's word count: b,25 uses this to avoid favoring long chunks
+        # record which chunk contain the word and how many times the word appear in that chunk
         for word, count in Counter(words).items():
             postings[word].append([index, count])
-    payload = {"version": INDEX_VERSION, "document_count": len(listing["documents"]),
-               "chunks": chunks, "lengths": lengths, "postings": dict(postings)}
+        # result will look like this:
+        # postings = {
+        #   "refund":  [[3, 2], [17, 1]],   # chunk 3 has "refund" twice, chunk 17 once
+        #   "delay":   [[3, 4], [5, 1], [17, 2]],
+        #   ...
+        # }
+
+    payload = {"version": INDEX_VERSION, 
+               "document_count": len(listing["documents"]),
+               "chunks": chunks, 
+               "lengths": lengths, 
+               "postings": dict(postings)
+               }
     path = Path(tools.cache_dir) / INDEX_FILE
     # Setup is the only place this file is written.
-    path.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-    return {"documents": payload["document_count"], "chunks": len(chunks),
-            "index_bytes": path.stat().st_size}
+    path.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")   # separators drops spaces to keep file small
+
+    # return a summary for analysis
+    return {"documents": payload["document_count"], 
+            "chunks": len(chunks),
+            "index_bytes": path.stat().st_size
+            }
 
 
 class RuleSearch:
     def __init__(self, cache_dir):
+        """
+        load the index from the cache directory and parse it
+        """
         payload = json.loads((Path(cache_dir) / INDEX_FILE).read_text(encoding="utf-8"))
         if payload["version"] != INDEX_VERSION:
             raise ValueError("Rule index version changed: rerun setup")
@@ -99,11 +149,17 @@ class RuleSearch:
         Omit company to also search laws and cross-border documents. Scores are
         ranking values, not confidence estimates. No lexical match returns [].
         """
+        # force the range between 1-10
         top_k = max(1, min(10, int(top_k)))
+        # map chunk index to a running score
         scores = defaultdict(float)
+        # total chunk count
         n = len(self.chunks)
-        for word in set(tokenize(query)):
-            matches = self.postings.get(word, [])
+
+        # score each query word (query is tokenized such as documents)
+        for word in set(tokenize(query)):   # set: word repeated in the query counts once
+            # calculate idf (rarity the word)
+            matches = self.postings.get(word, [])   # list of [chunk, count]
             idf = math.log(1 + (n - len(matches) + 0.5) / (len(matches) + 0.5))
             for index, frequency in matches:
                 if company and normalize(self.chunks[index]["company"]) != normalize(company):
