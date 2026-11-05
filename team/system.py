@@ -5,6 +5,9 @@ You write the code of each function below. The two functions that setup() and so
 runs as it is and files no claim. The other two raise NotImplementedError until you write them.
 """
 
+import json
+import time
+
 from rule_search import RuleSearch, build_rule_index as _build_rule_index
 
 
@@ -109,11 +112,168 @@ def tool_definitions():
     ]
 
 
+MODEL = "gpt-6-luna"
+MAX_TOOL_RESULT_CHARS = 6000
+MAX_SECONDS = 150          # the quick score allows 180 s per request
+MAX_CONSECUTIVE_ERRORS = 3
+
+SYSTEM_PROMPT = """You are a claims assistant for late trains in Switzerland, Germany, France and Italy. \
+A traveler describes a trip. You decide whether compensation is owed and file the claims.
+
+Workflow:
+1. Read the request. Use ask_traveler only for facts that the decision depends on and that are not yet known. \
+Never ask the same topic twice. "I don't know." is final.
+2. list_forms / get_form to see which companies have forms and the exact fields.
+3. search_rules (free, does not use the tool budget) to find the company's compensation rules. Query in the \
+documents' language. Check thresholds, percentages, ticket type, travelcards, delay cause and cross-border rules.
+4. Verify the delay with train data: train_stops or find_trains (search each leg of a connection separately). \
+Delay = recorded minus planned time, whole minutes rounded down. Use the data's times, not the traveler's memory. \
+For a missed connection, the minimum change time is 5 min unless: Bern/Lausanne/Brig/Lugano 5; Basel SBB/Zuerich HB 7; \
+Geneve/Frankfurt Hbf/Strasbourg/Stuttgart Hbf 8; Milano C./Muenchen Hbf/Lyon Part Dieu/Torino PS/Bologna C./Firenze SMN 10; \
+Paris stations/Roma Termini 15. If the traveler does not know the train taken after, use the first direct train that \
+leaves at least the minimum change time after the late arrival (never a cancelled one).
+5. Compute the amount under the company's rules from the price the traveler paid, in the currency paid.
+6. file_claim once per company and ticket, for the total amount, with the exact fields from get_form. \
+The train on the form is the first late or cancelled train that caused the late arrival (for a missed connection, \
+the late incoming train). If the filing is rejected, fix the fields and retry.
+7. If no compensation is owed, call no_claim with the company that would receive the claim, after verifying rules and train data.
+8. When every claim is filed and accepted (or no_claim is recorded), reply with one short sentence and no tool call.
+
+You have at most 20 tool calls (search_rules excluded), so do not waste them. Deadlines and proof are always satisfied."""
+
+
+def _clip(result):
+    # Turn a tool result into JSON text for the model.
+    # ensure_ascii=False keeps German/French/Italian letters readable; default=str avoids crashes on odd types.
+    text = json.dumps(result, ensure_ascii=False, default=str)
+    # Cut very long results: every character costs input tokens, and the run has a small cost cap.
+    if len(text) > MAX_TOOL_RESULT_CHARS:
+        text = text[:MAX_TOOL_RESULT_CHARS] + "...[truncated]"
+    return text
+
+
+def _is_error(result):
+    # The tools report problems as a dict like {"error": "reason"}.
+    return isinstance(result, dict) and "error" in result
+
+
+def dispatch(call, tools, state):
+    """
+    Run one model tool call and return a JSON-able result
+    """
+    # The model's call looks like {"id": ..., "function": {"name": ..., "arguments": "<json text>"}}.
+    fn = call.get("function", {})
+    name = fn.get("name")
+
+    # Arguments arrive as JSON text: parse them, and require a JSON object (a dict).
+    # On failure, send the error back to the model as the tool result, so it can try again
+    try:
+        args = json.loads(fn.get("arguments") or "{}")
+        if not isinstance(args, dict):
+            raise ValueError("arguments must be an object")
+    except Exception as e:
+        return {"error": f"invalid arguments: {e}"}
+
+    try:
+        # Rule search runs on our own local index. 
+        # It is free: it does not use the 20 tool calls.
+        if name == "search_rules":
+            return search_rules(tools, args.get("query", ""), company=args.get("company"),
+                                top_k=int(args.get("top_k") or 5))
+
+        # never ask the same topic twice (it costs points)
+        if name == "ask_traveler":
+            topic = args.get("topic")
+            if topic in state["answers"]:
+                # Reuse the earlier answer without calling the tool again
+                return state["answers"][topic] + " (already asked; same answer)"
+            result = tools.ask_traveler(topic)
+            # Remember good answers for later repeats
+            if not _is_error(result):
+                state["answers"][topic] = result if isinstance(result, str) else json.dumps(result)
+            return result
+
+        # All other tools: call the method with the same name on `tools`, using the model's arguments.
+        # Only these names are allowed, so the model cannot call anything else.
+        if name in ("departures", "find_trains", "train_stops", "list_forms", "get_form",
+                    "file_claim", "no_claim"):
+            result = getattr(tools, name)(**args)
+            # Count a filing only if it worked: no error, and no rejection words in the answer.
+            if name in ("file_claim", "no_claim") and not _is_error(result):
+                text = json.dumps(result, default=str).lower()
+                if not any(w in text for w in ("reject", "invalid", "not accepted")):
+                    state["filed"] += 1
+            return result
+
+        return {"error": f"unknown tool {name}"}
+    except TypeError as e:          # wrong or missing argument names
+        return {"error": f"bad arguments for {name}: {e}"}
+    except Exception as e:
+        # Any other failure goes back to the model as an error result.
+        # The budget/time limit errors are not caught here, so they still end the request.
+        return {"error": f"{name} failed: {e}"}
+
+
 def run_agent(request_text, tools):
-    # Your agent loop: the message history, and the tool calls that the model asks for.
-    return None
+    # The conversation so far: the instructions, then the traveler's request.
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": request_text},
+    ]
+    # get the tool descriptions the model can use
+    defs = tool_definitions()
+    # Notes for this request: claims filed, answers already given, errors in a row, start time, nudge sent.
+    state = {"filed": 0, "answers": {}, "errors": 0, "start": time.time(), "nudged": False}
+
+    # Repeat until a stop rule says we are done
+    while not should_stop(messages, tools, state):
+        # Ask the model what to do next
+        resp = tools.llm(messages, model=MODEL, tools=defs, max_tokens=2000)
+        if not isinstance(resp, dict) or "error" in resp:
+            break   # the model call failed: stop
+        msg = resp["choices"][0]["message"]
+        messages.append(msg)    # unchanged: keeps encrypted_reasoning???
+
+        # Tool calls the model wants us to run (empty if it just wrote text)
+        calls = msg.get("tool_calls") or []
+        if not calls:
+            # The model thinks it is done. If nothing was filed, remind it once and keep going
+            if state["filed"] == 0 and not state["nudged"]:
+                state["nudged"] = True
+                messages.append({"role": "user", "content":
+                                 "Nothing is filed yet. Call file_claim, or no_claim if nothing is owed."})
+                continue
+            break
+
+        # Run each requested tool and give the result back to the model.
+        for call in calls:
+            result = dispatch(call, tools, state)
+            # Count errors in a row: +1 on an error, back to 0 on a success.
+            state["errors"] = state["errors"] + 1 if _is_error(result) else 0
+            # The tool message must carry the same id as the call it answers.
+            messages.append({"role": "tool", "tool_call_id": call["id"], "content": _clip(result)})
+
+    # Return the model's last text, only for our own logs (it is not graded)
+    last = messages[-1]
+    return last.get("content") if last.get("role") == "assistant" else None
 
 
-def should_stop(messages, tools):
-    # Your stopping rule: when you end the loop and return from solve().
-    raise NotImplementedError
+def should_stop(messages, tools, state):
+    """
+    Stop when out of budget, out of time, or stuck in errors. 
+    The model ending its turn is handled in run_agent.
+    """
+    # Too much time used
+    if time.time() - state["start"] > MAX_SECONDS:
+        return True
+    # Too many errors in a row
+    if state["errors"] >= MAX_CONSECUTIVE_ERRORS:
+        return True
+    left = tools.budget()   # free call: how many model and tool calls remain
+    # No model calls left
+    if left.get("model_calls_left", 1) <= 0:
+        return True
+    # No tool calls left and something is already filed: nothing more to do
+    if left.get("tool_calls_left", 1) <= 0 and state["filed"] > 0:
+        return True
+    return False
