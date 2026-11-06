@@ -12,3 +12,4 @@
 - Run everything with `python3 -I` inside the venv.
 - Test with: `python3 -I run_practice.py --system team/system.py`
 - Never commit `P2_TOKEN`, `venv/`, or `data/trains.sqlite`.
+- When building a new solution (commit), add an entry to `CHANGELOG.md` with the current date and a proposed name for the commit. Never commit without the user permission
