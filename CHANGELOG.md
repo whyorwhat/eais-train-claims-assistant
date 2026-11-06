@@ -4,6 +4,21 @@ Newest first.
 
 ---
 
+## 06/11/2026 - 
+
+### 4. P002: no questions asked, provenance failed
+
+**Problem.** P002 (Karlsruhe to Basel SBB, EC 9) scored 0. Company, train and amount (4.63 EUR) were right, but the model asked 0 questions, so the required topics `ticket_seller` or `ticket_structure`, and `delay_reason`, were missing before the filing (provenance check).
+
+**Cause.** Item 1 from previous commit over-corrected. "Ask only for facts the formula uses" made the model skip facts that do not feed the amount but decide the company (a cross-border ticket goes to DB or SBB depending on the seller) or whether a claim is allowed (cause exclusions). It got DB right by luck.
+
+**Solution.** In `team/system.py`, step 3b of `SYSTEM_PROMPT` and the `ask_traveler` description now say to ask
+when a fact (a) feeds the formula, (b) decides which company gets the claim, or (c) decides whether a claim is
+allowed. `delay_reason` is asked whenever the rules have cause exclusions, and `ticket_seller` or `ticket_structure` for international trips, trips with a change, or when more than one company could be responsible. It also says that the first two questions beyond the needed facts never cost points (the limit is the facts needed plus 2).
+
+**Check.** To rerun: `python3 -I run_practice.py --system team/system.py --only P002,P001`. Expected: P002 asks
+`delay_reason` and a ticket topic, and P001 still asks only `ticket_price`.
+
 ## 06/11/2026 - Fewer questions, and dates worked out in code
 
 ### 1. Too many questions to the traveler

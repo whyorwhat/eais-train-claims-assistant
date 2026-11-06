@@ -62,9 +62,9 @@ def tool_definitions():
 
     return [
         tool("ask_traveler",
-             "Ask about ONE fact that the compensation rule or the claim form needs and that the request does not already state. "
-             "Questions are limited and cost points: do not ask about facts that would not change the amount, the train "
-             "or the decision, do not repeat a topic, and do not ask before reading the rules.",
+             "Ask about ONE fact that feeds the compensation formula, decides which company gets the claim, or decides whether a "
+             "claim is allowed (e.g. delay_reason, ticket_seller or ticket_structure), and that the request does not already state. "
+             "Questions are limited: skip facts that change nothing, do not repeat a topic, and do not ask before reading the rules.",
              {"topic": {
                  "type": "string",
                  "enum": ["travel_date", "departure_time", "route", "ticket_structure",
@@ -135,14 +135,19 @@ request gives no clue at all.
 3. search_rules (free, does not use the tool budget) to find the company's compensation rules, BEFORE you ask the \
 traveler anything. Query in the \
 documents' language. Find the exact formula: the delay thresholds, the percentages and what they are applied to.
-3b. Ask the traveler ONLY for a fact that (a) your formula or the form really uses, and (b) the request does not state. \
-Typical cases: ticket_price when the compensation is a share of the price or the form asks for it; delay_reason when the \
-rule depends on the cause; ticket_structure or ticket_seller when it decides which company or which ticket is claimed; \
+3b. Ask the traveler for a fact when it (a) feeds your formula, OR (b) decides WHICH company receives the claim, \
+OR (c) decides WHETHER a claim is allowed at all, and the request does not already state it. Typical cases: \
+ticket_price when the compensation is a share of the price or the form asks for it; \
+delay_reason whenever the rules say compensation depends on the cause (force majeure, strikes, weather, exclusions) \
+- ask it before you file or decline, even if the amount does not depend on it; \
+ticket_structure or ticket_seller when the trip is international or cross-border, has a change, or the claim could go \
+to more than one company (who sold the ticket and whether it is one through ticket decide the company and the ticket); \
 train_after_missed_connection or arrival_time for a missed connection; departure_time when the train is unclear; \
-travel_date when the date cannot be worked out. Do NOT ask about travel_class, travelcard, reservation, booking_date or \
-payment_preference unless the rule or the form explicitly depends on it. Each question is limited and costs points, so \
-if a fact would not change the amount, the train or the decision, skip it. Ask one topic at a time, never the same topic \
-twice, and treat "I don't know." as final. Stop asking as soon as you can decide.
+travel_date when the date cannot be worked out. \
+Questions are limited, but the first two beyond the facts you really need never cost points, so do not skip a \
+question of type (b) or (c) just to save budget. Do NOT ask about travel_class, travelcard, reservation, booking_date \
+or payment_preference unless the rule or the form explicitly depends on it. Ask one topic at a time, never the same \
+topic twice, and treat "I don't know." as final. Stop asking once the amount, the company and the eligibility are settled.
 4. Verify the delay with train data: train_stops or find_trains (search each leg of a connection separately). \
 Delay = recorded minus planned time, whole minutes rounded down. Use the data's times, not the traveler's memory. \
 For a missed connection, the minimum change time is 5 min unless: Bern/Lausanne/Brig/Lugano 5; Basel SBB/Zuerich HB 7; \
