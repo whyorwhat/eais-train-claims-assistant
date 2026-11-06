@@ -5,3 +5,4 @@ __pycache__
 .env
 data/trains.sqlite
 .venv
+runs
