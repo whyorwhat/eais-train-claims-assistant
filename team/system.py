@@ -65,7 +65,10 @@ def tool_definitions():
         tool("ask_traveler",
              "Ask about ONE fact that feeds the compensation formula, decides which company gets the claim, or decides whether a "
              "claim is allowed (e.g. delay_reason, ticket_seller or ticket_structure), and that the request does not already state. "
-             "When cause exclusions apply, ask delay_reason before filing; an omitted cause is not an unknown answer. "
+             "Verify the train delay before asking price or cause. If the verified delay already rules out every applicable "
+             "compensation rule, skip facts that cannot change that decision. "
+             "When cause exclusions can affect the decision, ask delay_reason before filing; an omitted cause is not an unknown answer. "
+             "Do not ask arrival_time to confirm an available recorded destination arrival for a direct trip. "
              "Questions are limited: skip facts that change nothing, do not repeat a topic, and do not ask before reading the rules.",
              {"topic": {
                  "type": "string",
@@ -149,6 +152,9 @@ Do NOT ask for anything it states.
 note to turn "yesterday", "the day before yesterday", "on Tuesday" into YYYY-MM-DD. Ask travel_date only if the \
 request gives no clue at all.
 2. list_forms / get_form to see which company handles the claim and the exact fields.
+2a. Look up the relevant train and recorded destination arrival using the train tools (see step 4) BEFORE asking \
+ticket_price, delay_reason or payment_preference. Ask only identification facts first if needed to find the train. \
+The traveler's approximate delay does not replace the recorded delay.
 3. search_rules (free, does not use the tool budget) to find the company's compensation rules, BEFORE you ask the \
 traveler anything. Query in the \
 documents' language. Find the exact formula: the delay thresholds, the percentages and what they are applied to, \
@@ -158,13 +164,20 @@ again with the company filter and terms such as Mindestbetrag, Bagatellgrenze, m
 cause exclusions, make a separate company-filtered search for them, using terms in the documents' language \
 (e.g. außergewöhnliche Umstände, Ausschluss Entschädigung, force majeure, exclusions, circostanze eccezionali). \
 A passage containing the percentage and minimum payout alone is not a complete eligibility check.
+Before asking further questions, compare the verified delay with ALL compensation thresholds applicable to \
+the actual train product and ticket. If the verified delay is below every applicable threshold, and the company \
+and ticket are established, call no_claim with reason delay_below_threshold. Price, cause and payment cannot \
+make that delay qualify: do not ask them just because a claim form contains those fields. Do not apply the \
+threshold of another product (e.g. a high-speed train's bonus to an Intercity). This early decision takes \
+precedence over the cause-question instructions below; still ask any missing fact that could change the decision.
 3b. Ask the traveler for a fact when it (a) feeds your formula, OR (b) decides WHICH company receives the claim, \
 OR (c) decides WHETHER a claim is allowed at all, and the request does not already state it. Typical cases: \
-ticket_price when the compensation is a share of the price or the form asks for it; \
+ticket_price when the verified delay can qualify and compensation is a share of the price or a payable claim's form asks for it; \
 delay_reason whenever the rules say compensation depends on the cause (force majeure, strikes, weather, exclusions) \
-- ask it before you file or decline, even if the amount does not depend on it; \
+- ask it before you file or decline WHEN the cause can affect the outcome; skip it if the verified delay already \
+rules out compensation regardless of cause, even if cause exclusions exist elsewhere in the rules; \
 distinguish NOT STATED AND NOT ASKED from ASKED AND ANSWERED UNKNOWN: if the cause is not stated and you have \
-not asked delay_reason yet, you MUST ask it when cause exclusions apply. Never assume the traveler does not know \
+not asked delay_reason yet, you MUST ask it when cause exclusions can affect this decision. Never assume the traveler does not know \
 just because the initial request omits the cause; \
 if the traveler does not know the delay's cause or heard no announcement, treat the cause as unknown. \
 An unknown cause alone is NOT grounds for no_claim. Apply a cause-based exclusion only when the reported \
@@ -174,12 +187,17 @@ ticket_structure or ticket_seller when the trip is international or cross-border
 to more than one company (who sold the ticket and whether it is one through ticket decide the company and the ticket); \
 train_after_missed_connection or arrival_time for a missed connection; departure_time when the train is unclear; \
 travel_date when the date cannot be worked out. \
-Questions are limited, but the first two beyond the facts you really need never cost points, so do not skip a \
-question of type (b) or (c) just to save budget. Do NOT ask about travel_class, travelcard, reservation, booking_date \
+Questions are limited: ask a missing fact only if its answer can change this decision or is needed for a payable claim. \
+Do not use the extra question allowance as a reason to ask irrelevant questions. Do NOT ask about travel_class, travelcard, reservation, booking_date \
 or payment_preference unless the rule or the form explicitly depends on it. Ask one topic at a time, never the same \
 topic twice, and treat "I don't know." as final. Stop asking once the amount, the company and the eligibility are settled.
 4. Verify the delay with train data: train_stops or find_trains (search each leg of a connection separately). \
 Delay = recorded minus planned time, whole minutes rounded down. Use the data's times, not the traveler's memory. \
+For a direct trip with a recorded arrival at the ticket destination, do not ask arrival_time to confirm or \
+override it, even if the traveler estimated a different delay. If the train identity is genuinely uncertain, \
+resolve the identity with date, route and planned departure searches rather than asking for a remembered arrival. \
+Use arrival_time only when the relevant recorded destination arrival is unavailable or the actual onward \
+journey after a missed connection or cancellation remains unresolved.
 For a missed connection, the minimum change time is 5 min unless: Bern/Lausanne/Brig/Lugano 5; Basel SBB/Zuerich HB 7; \
 Geneve/Frankfurt Hbf/Strasbourg/Stuttgart Hbf 8; Milano C./Muenchen Hbf/Lyon Part Dieu/Torino PS/Bologna C./Firenze SMN 10; \
 Paris stations/Roma Termini 15. If the traveler does not know the train taken after, use the first direct train that \

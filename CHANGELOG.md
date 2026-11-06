@@ -4,6 +4,18 @@ Newest first.
 
 ---
 
+## 06/11/2026 - Verify delay before asking unnecessary questions (addressing P039)
+
+**Proposed commit name.** Check train delay before requesting compensation facts.
+
+**Problem.** P039 (Napoli Centrale to Roma Termini, IC 95072) correctly recorded `no_claim` but scored only 0.75 of 1 because it asked three questions against a limit of two. It asked `ticket_price` and `delay_reason` before looking up the train, then asked `arrival_time` even after searches established the recorded destination arrival. The train arrived at 19:25 instead of 18:34: 51 minutes late, below the applicable Intercity compensation threshold of 60 minutes. No traveler questions were needed for that decision.
+
+**Cause.** The workflow placed questions before train verification and told the model to ask about cause exclusions without checking whether the cause could affect an already ineligible delay. It also treated the traveler's estimate of over an hour as a reason to ask for an arrival time despite authoritative recorded data. The extra-question allowance wording encouraged unnecessary questions.
+
+**Solution.** In `team/system.py`, the prompt and `ask_traveler` description now require looking up the train and destination delay before requesting price, cause or payment facts, except for identification questions needed to find the train. Once the verified delay is below every compensation threshold applicable to the actual product and the company and ticket are established, the assistant should record `no_claim` with reason `delay_below_threshold` without asking facts that cannot change the outcome. Cause questions remain required when they can affect eligibility, including payable claims such as P041. For direct trips with a recorded destination arrival, the assistant must use that data rather than ask the traveler to confirm it. Missing recorded arrivals and unresolved onward journeys remain valid reasons to ask `arrival_time`. The prompt no longer encourages using the extra question allowance.
+
+**Check.** Reviewed the P039 run log and confirmed both `find_trains` searches returned a 51-minute arrival delay. Python syntax and `git diff --check` passed. The full model-driven rerun remains unverified; expected behavior is the same correct `no_claim` decision without irrelevant traveler questions. P041 should also be rerun to check that necessary cause questions remain intact.
+
 ## 06/11/2026 - Validate no_claim decisions before recording (addressing P041)
 
 **Proposed commit name.** Validate no-claim reasons and compensation thresholds.
