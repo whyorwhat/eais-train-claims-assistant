@@ -4,6 +4,18 @@ Newest first.
 
 ---
 
+## 06/11/2026 - Check minimum payout before filing (fixing P043)
+
+**Proposed commit name.** Check minimum compensation payout before filing.
+
+**Problem.** P043 (Leipzig Hbf to Erfurt Hbf, ICE 507) scored -0.50. The assistant correctly found a 63-minute delay and calculated 25% of the 11.90 EUR ticket price, rounded to 2.98 EUR, but filed a claim even though DB does not pay compensation below 4 EUR. The correct action was `no_claim("DB")`.
+
+**Cause.** The retrieved DB passage included the minimum payout, but the model overlooked it. The prompt emphasized delay thresholds and percentages without explicitly requiring a comparison between the calculated compensation and the minimum payable amount. The form accepted the fields, but form acceptance does not establish that compensation is owed.
+
+**Solution.** In `team/system.py`, `SYSTEM_PROMPT` now requires retrieving the applicable minimum payout and currency, then comparing the calculated compensation (not the ticket price) against it before filing. Below the minimum, the assistant must call `no_claim` after verifying train data and missing decision facts. It must not round the compensation up to the minimum. The `file_claim` and `no_claim` tool descriptions reinforce this distinction. The rule is read from each company's documents rather than assuming the same minimum for every company. The prompt includes the example 11.90 EUR at 25% = 2.98 EUR, below a 4 EUR minimum.
+
+**Check.** Python syntax and `git diff --check` passed. A subsequent course-app screenshot showed P043 scoring 1.00 of 1 after the minimum payout change.
+
 ## 06/11/2026 - improved question asking (fixing P002)
 
 **Problem.** P002 (Karlsruhe to Basel SBB, EC 9) scored 0. Company, train and amount (4.63 EUR) were right, but the model asked 0 questions, so the required topics `ticket_seller` or `ticket_structure`, and `delay_reason`, were missing before the filing (provenance check).
