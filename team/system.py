@@ -162,8 +162,10 @@ Do NOT ask for anything it states."""
 
 # Step 1b: travel date. "Yesterday" etc. is resolved using the calendar note added to the first message.
 P_TRAVEL_DATE = """1b. The travel date: the "Date:" line is the day the traveler WROTE, not the day of the trip. Use the calendar \
-note to turn "yesterday", "the day before yesterday", "on Tuesday" into YYYY-MM-DD. Ask travel_date only if the \
-request gives no clue at all."""
+note to turn "yesterday", "the day before yesterday", "on Tuesday" into YYYY-MM-DD. If the request gives no day, \
+weekday or date for the trip (only the "Date:" line), your FIRST tool call must be ask_traveler(travel_date). Do not \
+call find_trains, departures or train_stops with a guessed date, and do not scan several days to find a train that \
+matches the story: the traveler's answer is required evidence for the date."""
 
 # Step 2: find the right form and company (who handles the claim, which fields are needed).
 P_FORMS = "2. list_forms / get_form to see which company handles the claim and the exact fields."
@@ -233,8 +235,13 @@ are satisfied. Do not ask delay_reason again after an unknown answer; \
 ticket_structure or ticket_seller when the trip is international or cross-border, has a change, or the claim could go \
 to more than one company (who sold the ticket and whether it is one through ticket decide the company and the \
 ticket); \
-train_after_missed_connection or arrival_time for a missed connection; departure_time when the train is unclear; \
+train_after_missed_connection or arrival_time ONLY when the request or the train data shows a missed connection \
+(never for a direct trip with no change); \
+departure_time whenever the request gives neither a planned departure time nor a train number: ask it even if a \
+search shows only one candidate train, because the traveler's answer is what identifies the train; \
 travel_date when the date cannot be worked out. \
+Ask ticket_structure or ticket_seller only for a trip with a change, a cross-border trip, or when the company is \
+unclear: a domestic direct trip on one named train needs neither. \
 Questions are limited: ask a missing fact only if its answer can change this decision or is needed for a \
 payable claim. \
 Do not use the extra question allowance as a reason to ask irrelevant questions. Do NOT ask about travel_class, \
@@ -258,6 +265,8 @@ question if the resulting final delay can qualify. Keep the late incoming train 
 For a direct trip with a recorded arrival at the ticket destination, do not ask arrival_time to confirm or \
 override it, even if the traveler estimated a different delay. If the train identity is genuinely uncertain, \
 resolve the identity with date, route and planned departure searches rather than asking for a remembered arrival. \
+When the request has no planned departure time or train number, ask departure_time. NEVER choose the \
+train because its recorded delay matches the traveler's estimate: that is circular and ignores the real train. \
 Use arrival_time only when the relevant recorded destination arrival is unavailable or the actual onward \
 journey after a missed connection or cancellation remains unresolved.
 For a missed connection, the minimum change time is 5 min unless: Bern/Lausanne/Brig/Lugano 5; Basel SBB/Zuerich HB 7; \
@@ -266,7 +275,11 @@ Paris stations/Roma Termini 15. If the traveler does not know the train taken af
 leaves at least the minimum change time after the late arrival (never a cancelled one)."""
 
 # Step 5: compute the compensation from the price paid, in the currency paid.
-P_COMPUTE = "5. Compute the amount under the company's rules from the price the traveler paid, in the currency paid."
+P_COMPUTE = """5. Compute the amount under the company's rules from the price the traveler paid, in the currency paid. \
+Select ONE tier: the highest threshold that the verified final delay in whole minutes REACHES, using the rule's exact \
+boundary wording (from / over / at least). A delay below the higher threshold gets only the lower tier. \
+Before calling file_claim or no_claim, write one line: "final delay = X min -> tier Y% (threshold Z) x price P = amount A; \
+minimum M". Then act on it."""
 
 # Step 5b: compare the compensation (not the ticket price) with the company's minimum payout.
 # Below the minimum -> no_claim; at or above -> file_claim.
@@ -275,7 +288,10 @@ found in the company's rules, following their rounding and boundary conditions. 
 not guarantee a payout. If the compensation is below the minimum, do NOT file a claim: call no_claim(company) \
 after verifying the required train data and missing decision facts. Do not round the compensation up to the minimum. \
 For example, if the rules say amounts below EUR 4 are not paid, EUR 11.90 at 25% gives EUR 2.98, so call no_claim. \
-Apply the actual company's rule; do not assume every company has the same minimum.
+Apply the actual company's rule; do not assume every company has the same minimum. \
+The minimum check is mandatory on EVERY payable-looking claim: if you have not yet found the minimum payout in the \
+rules, search for it now. If A < M in your calculation line, your next tool call MUST be no_claim with reason \
+below_minimum, compensation_amount and minimum_payout, never file_claim.
 If compensation meets the applicable minimum and no exclusion is established, use file_claim, not no_claim. \
 For example, EUR 16.90 at 25% gives EUR 4.23, which meets a EUR 4 minimum."""
 
@@ -294,7 +310,11 @@ the late incoming train). If the filing is rejected, fix the fields and retry.""
 # Step 7: sanity check before no_claim (wrong date or train?), then record no_claim with the company.
 P_SANITY_CHECK = """7. Before deciding that nothing is owed, check that the data matches the story. If the traveler says the train was \
 late but the data shows it on time, you most likely have the wrong date or train: re-check the date with the calendar \
-note and search again. If no compensation is owed, call no_claim with the company that would receive the claim, \
+note and search again. A recorded delay far from the traveler's account (e.g. 16 min recorded against about \
+65 reported) is a mismatch: do NOT call no_claim on it. If the trip date was not stated, ask travel_date (never \
+scan days yourself); otherwise search the neighbouring days and the other trains of that route. Record no_claim for \
+a mismatch only after that. \
+If no compensation is owed, call no_claim with the company that would receive the claim, \
 after verifying rules and train data."""
 
 # Step 8: finish with one short sentence once every claim is filed or no_claim is recorded.

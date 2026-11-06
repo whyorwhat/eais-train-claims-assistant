@@ -4,6 +4,31 @@ Newest first.
 
 ---
 
+## 06/11/2026 - Enforce minimum payout, tier choice, travel date and train identification (fixing P003, P032, P038, P045, P025)
+
+**Proposed commit name.** Tighten minimum-payout, tier, date and train-identification rules in the prompt.
+
+**Problem.** The full practice run `runs/20261106-154827-62364-system` scored 30.75/36 with five cases below full marks:
+- P003 (-0.50 penalty): filed 3.08 EUR for an 80-minute delay on a 12.30 EUR DB ticket, below DB's 4 EUR minimum. It should have been `no_claim`.
+- P032 (-0.50 penalty): the request gave only the writing date. The assistant assumed the trip was the day before, found ICE 693 only 16 minutes late (the traveler reported about 65) and recorded `no_claim` with 0 questions. It should have filed.
+- P038 (0): missed connection Stuttgart-Köln-Hamburg. The final delay was correctly computed as 106 minutes, but the assistant filed 50% (45.50 EUR) instead of the 25% tier (22.75 EUR).
+- P045 (0): no departure time was given and 17 trains matched Brig-Olten. The assistant picked ICE 278 because its 71-minute delay matched the traveler's estimate, without asking `departure_time`.
+- P025 (-0.25): 4 questions against a limit of 3. It asked `train_after_missed_connection` and `ticket_structure` for a direct domestic TGV.
+
+**Cause.** The rules for these cases were already in the prompt but too soft for the model to apply reliably, or missing. The minimum-payout check had no mandatory action, tier selection had no explicit procedure, the date rule did not cover a request with only a writing date, the sanity check did not stop `no_claim` on a large delay mismatch, and nothing forbade identifying a train from its delay. Missed-connection and ticket-structure questions were not restricted to cases that need them.
+
+**Solution.** In `team/system.py`:
+- `P_MINIMUM_PAYOUT`: the minimum check is mandatory. If the minimum is not yet found, search for it. If the calculated amount is below it, the next call must be `no_claim` with reason `below_minimum`, never `file_claim`.
+- `P_COMPUTE`: select the highest tier whose threshold the final delay in whole minutes reaches, using the rule's boundary wording. The model must write one line, "final delay = X min -> tier Y% x price P = amount A; minimum M", before filing or declining.
+- `P_TRAVEL_DATE`: if the request gives no day, weekday or date for the trip, ask `travel_date` before searching trains.
+- `P_SANITY_CHECK`: a recorded delay far from the traveler's account is a mismatch. Do not call `no_claim` on it before asking for the date or searching neighbouring days and other trains.
+- `P_VERIFY_DELAY` and `P_ASK_QUESTIONS`: ask `departure_time` when no planned departure is given and several trains match; never pick a train because its delay matches the traveler's estimate. `train_after_missed_connection` and `arrival_time` only when a missed connection is shown; `ticket_structure` and `ticket_seller` only for a change, a cross-border trip or an unclear company.
+No route, company, price or amount is hardcoded.
+
+**Second iteration.** A rerun of the first patch (`runs/20261106-161258-69206-system`) fixed the amounts but both P025 and P032 still scored 0 on provenance. P025 skipped `departure_time` because my exception ("do not ask if exactly one train matches") let the model identify the train by itself. P032 guessed the date 2026-10-19 and scanned for a matching train instead of asking `travel_date`; it filed the right claim but without the required answer. Changes: step 1b now requires `ask_traveler(travel_date)` as the first tool call when the request names no trip day, and forbids guessed or scanned dates; `departure_time` must be asked whenever the request gives neither a planned departure nor a train number, even if a search shows one candidate; the step 7 mismatch rule says never to scan days instead of asking.
+
+**Check.** First iteration: P025 and P032 scored 0 on provenance as described above (P003, P038, P045 results not yet reported). Second iteration not yet run. Python syntax parses. A full 36-case run is still needed to check the stricter `departure_time` and `travel_date` rules do not add questions to requests that were already identifiable.
+
 ## 06/11/2026 - Keep separate-ticket connection claims independent (fixing P024)
 
 **Proposed commit name.** Respect separate ticket contracts when evaluating missed connections.
