@@ -1,0 +1,68 @@
+# Changelog: problem and solution per commit
+
+Newest first.
+
+---
+
+## 06/11/2026 - Fewer questions, and dates worked out in code
+
+### 1. Too many questions to the traveler
+
+**Problem.** In P001 (OUIGO, Toulon to Nice), the model asked `ticket_price`, `travel_class` and `travelcard`.
+Only `ticket_price` was needed. The question limit is the `number_of_facts_needed + 2`, so the model used the
+whole allowance (3 of 3) on one request, and any further question would have cost 0.25 points.
+
+**Cause.** The prompt told the model to ask first and read the rules later, so it asked about everything that
+sounded relevant. Nothing told it which topics are rarely needed.
+
+**Solution.** In `team/system.py`:
+- `SYSTEM_PROMPT`: new order. Note what the request already states (step 1), read the form and the rules
+  (steps 2 and 3), and only then ask (step 3b).
+- Step 3b: ask only for a fact that the rule's formula or the form uses and that the request does not state.
+  It lists when each common topic is needed. It says not to ask about `travel_class`, `travelcard`,
+  `reservation`, `booking_date` or `payment_preference` unless a rule or the form depends on them.
+- The `ask_traveler` tool description says the same, because the model reads it on every call.
+
+### 2. Wrong travel date led to a wrong no_claim
+
+**Problem.** P001 still scored −0.50. The model called `no_claim` to OUIGO, although OUIGO owes 12.50 EUR
+(50% of 25.00 EUR for a 130-minute delay).
+
+**Cause.** The request says "Date: Thursday, 22 October 2026 ... The day before yesterday I travelled". The model searched 2026-10-22, the day the email was written, instead of 2026-10-20. On 22 October OUIGO 7853 was on time, so the model decided nothing was owed. It also wasted a tool call with `train_stops("OUIGO")`, which has no train number.
+
+**Solution.** In `team/system.py`:
+- `written_date()` reads the writing date from a line that starts with "Date:", "Datum:" or "Data:", in
+  English, German, French or Italian.
+- `date_note()` lists the 7 days before the writing date with weekday names, marking "yesterday" and "the day
+  before yesterday". `run_agent()` adds this to the conversation, so the model looks the date up instead of
+  calculating it.
+- New prompt step 1b: the "Date:" line is the day the traveler wrote, not the day of the trip.
+- New check in prompt step 7: if the traveler says the train was late but the data shows it on time, re-check
+  the date and search again before calling `no_claim`.
+- The `train_stops` description says that it needs a train number, and to use `departures` first otherwise.
+
+**Check.** `written_date()` returns the right writing date for all 36 practice requests. In all of them, the
+trip is 1 to 5 days before the writing date, never on it.
+
+### 3. No date line in live chat
+
+**Problem.** In live chat (`chat.py` or the course app), a message may have no "Date:" line, so there is no
+writing date to anchor "yesterday" or "on Monday". The first version of the parser also took any
+"day month year" in the first lines as the writing date, so "I travelled on 20 October 2026…" would have been
+read as the writing date and every relative date would have been wrong.
+
+**Solution.** In `team/system.py`:
+- `written_date()` accepts only a line labelled "Date:", "Datum:" or "Data:".
+- `with_date_line()`: if the message has no such line, it puts `Date: <weekday>, <day> <month> <year>` at the beginning of the message, using today's date from the system clock, in the same format as the practice requests. `run_agent()` calls it
+  first, so `written_date()` and `date_note()` work the same for practice requests and for live chat.
+  Messages that already have a date line are never changed.
+- An explicit date from the traveler (e.g. "20 October") overrides the calendar. For example: *"Yesterday my train was late"* with writing date 22 October means 21 October, taken from the calendar. *"On 20 October my train was late"* means 20 October, taken straight from the message, and the calendar isn't used.
+- The "no writing date" branch in `date_note()` stays only as a safety net.
+
+**Check.** All 36 practice requests keep their own date (0 changed). "Yesterday my ICE from Basel to Bern was
+40 minutes late." gets `Date: Friday, 6 November 2026` and a calendar starting at 2026-11-05.
+
+**Limit.** The train data covers only 19 to 26 October, and the system clock is later than that. In live chat,
+relative dates ("yesterday") therefore point outside the data and the train tools return an error with the days
+that they have. To test live chat, give an explicit date inside 19 to 26 October, or start the message with a
+`Date:` line in that range.

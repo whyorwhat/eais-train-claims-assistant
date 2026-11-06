@@ -6,7 +6,9 @@ runs as it is and files no claim. The other two raise NotImplementedError until 
 """
 
 import json
+import re
 import time
+from datetime import date, timedelta
 
 from rule_search import RuleSearch, build_rule_index as _build_rule_index
 
@@ -60,7 +62,9 @@ def tool_definitions():
 
     return [
         tool("ask_traveler",
-             "Ask about one missing fact needed for the decision. Do not repeat questions or ask for facts already given.",
+             "Ask about ONE fact that the compensation rule or the claim form needs and that the request does not already state. "
+             "Questions are limited and cost points: do not ask about facts that would not change the amount, the train "
+             "or the decision, do not repeat a topic, and do not ask before reading the rules.",
              {"topic": {
                  "type": "string",
                  "enum": ["travel_date", "departure_time", "route", "ticket_structure",
@@ -79,7 +83,8 @@ def tool_definitions():
               "destination": text("Arrival station name."), "date": date,
               "from_time": from_time, "to_time": to_time},
              ["origin", "destination", "date", "from_time", "to_time"]),
-        tool("train_stops", "Get all stops, planned and recorded times, and cancellations for a train.",
+        tool("train_stops", "Get all stops, planned and recorded times, and cancellations for a train. "
+             "You need the train number (e.g. 'ICE 201' or '7853'); if you only know the station and time, use departures first.",
              {"train": text("Train name or number, for example ICE 201."),
               "date": text("Service date when the train started, YYYY-MM-DD.")},
              ["train", "date"]),
@@ -121,11 +126,23 @@ SYSTEM_PROMPT = """You are a claims assistant for late trains in Switzerland, Ge
 A traveler describes a trip. You decide whether compensation is owed and file the claims.
 
 Workflow:
-1. Read the request. Use ask_traveler only for facts that the decision depends on and that are not yet known. \
-Never ask the same topic twice. "I don't know." is final.
-2. list_forms / get_form to see which companies have forms and the exact fields.
-3. search_rules (free, does not use the tool budget) to find the company's compensation rules. Query in the \
-documents' language. Check thresholds, percentages, ticket type, travelcards, delay cause and cross-border rules.
+1. Read the request and note which facts it already states (date, route, times, ticket, price, seller). \
+Do NOT ask for anything it states.
+1b. The travel date: the "Date:" line is the day the traveler WROTE, not the day of the trip. Use the calendar \
+note to turn "yesterday", "the day before yesterday", "on Tuesday" into YYYY-MM-DD. Ask travel_date only if the \
+request gives no clue at all.
+2. list_forms / get_form to see which company handles the claim and the exact fields.
+3. search_rules (free, does not use the tool budget) to find the company's compensation rules, BEFORE you ask the \
+traveler anything. Query in the \
+documents' language. Find the exact formula: the delay thresholds, the percentages and what they are applied to.
+3b. Ask the traveler ONLY for a fact that (a) your formula or the form really uses, and (b) the request does not state. \
+Typical cases: ticket_price when the compensation is a share of the price or the form asks for it; delay_reason when the \
+rule depends on the cause; ticket_structure or ticket_seller when it decides which company or which ticket is claimed; \
+train_after_missed_connection or arrival_time for a missed connection; departure_time when the train is unclear; \
+travel_date when the date cannot be worked out. Do NOT ask about travel_class, travelcard, reservation, booking_date or \
+payment_preference unless the rule or the form explicitly depends on it. Each question is limited and costs points, so \
+if a fact would not change the amount, the train or the decision, skip it. Ask one topic at a time, never the same topic \
+twice, and treat "I don't know." as final. Stop asking as soon as you can decide.
 4. Verify the delay with train data: train_stops or find_trains (search each leg of a connection separately). \
 Delay = recorded minus planned time, whole minutes rounded down. Use the data's times, not the traveler's memory. \
 For a missed connection, the minimum change time is 5 min unless: Bern/Lausanne/Brig/Lugano 5; Basel SBB/Zuerich HB 7; \
@@ -136,7 +153,9 @@ leaves at least the minimum change time after the late arrival (never a cancelle
 6. file_claim once per company and ticket, for the total amount, with the exact fields from get_form. \
 The train on the form is the first late or cancelled train that caused the late arrival (for a missed connection, \
 the late incoming train). If the filing is rejected, fix the fields and retry.
-7. If no compensation is owed, call no_claim with the company that would receive the claim, after verifying rules and train data.
+7. Before deciding that nothing is owed, check that the data matches the story. If the traveler says the train was \
+late but the data shows it on time, you most likely have the wrong date or train: re-check the date with the calendar \
+note and search again. If no compensation is owed, call no_claim with the company that would receive the claim, after verifying rules and train data.
 8. When every claim is filed and accepted (or no_claim is recorded), reply with one short sentence and no tool call.
 
 You have at most 20 tool calls (search_rules excluded), so do not waste them. Deadlines and proof are always satisfied."""
@@ -197,7 +216,14 @@ def dispatch(call, tools, state):
         # Only these names are allowed, so the model cannot call anything else.
         if name in ("departures", "find_trains", "train_stops", "list_forms", "get_form",
                     "file_claim", "no_claim"):
+            # Reading tools give the same answer for the same arguments, so an exact repeat is served from memory:
+            # it costs no tool call. (file_claim and no_claim are never repeated this way.)
+            key = (name, json.dumps(args, sort_keys=True, default=str))
+            if name not in ("file_claim", "no_claim") and key in state["seen"]:
+                return state["seen"][key]
             result = getattr(tools, name)(**args)
+            if name not in ("file_claim", "no_claim") and not _is_error(result):
+                state["seen"][key] = result   # keep only good results, so an error can be retried
             # Count a filing only if it worked: no error, and no rejection words in the answer.
             if name in ("file_claim", "no_claim") and not _is_error(result):
                 text = json.dumps(result, default=str).lower()
@@ -214,16 +240,106 @@ def dispatch(call, tools, state):
         return {"error": f"{name} failed: {e}"}
 
 
+# Month and weekday names in the four languages of the requests, for the "Date:" line at the top.
+# One row per month: the number, then the names in English, German, French and Italian.
+# The names have no accents and are lowercase, because _fold() removes accents before we look a name up.
+MONTH_TABLE = {
+    1:  ("january",   "januar",    "janvier",   "gennaio"),
+    2:  ("february",  "februar",   "fevrier",   "febbraio"),
+    3:  ("march",     "marz",      "mars",      "marzo"),
+    4:  ("april",     "april",     "avril",     "aprile"),
+    5:  ("may",       "mai",       "mai",       "maggio"),
+    6:  ("june",      "juni",      "juin",      "giugno"),
+    7:  ("july",      "juli",      "juillet",   "luglio"),
+    8:  ("august",    "august",    "aout",      "agosto"),
+    9:  ("september", "september", "septembre", "settembre"),
+    10: ("october",   "oktober",   "octobre",   "ottobre"),
+    11: ("november",  "november",  "novembre",  "novembre"),
+    12: ("december",  "dezember",  "decembre",  "dicembre"),
+}
+# name -> month number, used by written_date()
+MONTHS = {name: number for number, names in MONTH_TABLE.items() for name in names}
+WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+
+def _fold(text):
+    # lowercase without accents, so "März", "février" and "mercoledì" match the tables above
+    import unicodedata
+    text = unicodedata.normalize("NFKD", text).casefold()
+    return "".join(c for c in text if not unicodedata.combining(c))
+
+
+def written_date(request_text):
+    """The day the traveler wrote the request, from a line that starts with "Date:", "Datum:" or "Data:", or None.
+
+    Only a labelled line counts: a date in the body ("I travelled on 20 October 2026") is a travel date,
+    not the writing date, so we must not take it as the anchor for "yesterday".
+    """
+    for line in request_text.splitlines()[:5]:
+        folded = _fold(line)
+        if not re.match(r"\s*(date|datum|data)\s*:", folded):
+            continue
+        m = re.search(r"(\d{1,2})\.?\s+([^\W\d_]+)\s+(\d{4})", folded)
+        if m and m.group(2) in MONTHS:
+            try:
+                return date(int(m.group(3)), MONTHS[m.group(2)], int(m.group(1)))
+            except ValueError:
+                return None
+    return None
+
+
+MONTH_NAMES = ["January", "February", "March", "April", "May", "June", "July", "August", "September",
+               "October", "November", "December"]
+
+
+def with_date_line(request_text):
+    """If the message has no "Date:" line (e.g. a live chat message), put today's date from the system clock
+    at the top, in the same format as the practice requests, so written_date() can read it.
+
+    Returns (text, added), where added says that we used the clock."""
+    if written_date(request_text) is not None:
+        return request_text, False
+    today = date.today()
+    line = f"Date: {WEEKDAYS[today.weekday()]}, {today.day} {MONTH_NAMES[today.month - 1]} {today.year}"
+    return line + "\n\n" + request_text, True
+
+
+def date_note(request_text):
+    """A small calendar of the days before the writing day, so the model can resolve "yesterday",
+    "the day before yesterday" or "last Monday" without doing date arithmetic itself (ruling R1)."""
+    day = written_date(request_text)
+    if day is None:
+        # Safety net only: run_agent adds a Date line first, so this should not happen.
+        return ("The request has no writing date. If the traveler gives an explicit date (e.g. '20 October'), "
+                "use it. If the date is relative ('yesterday', 'on Monday') or missing, ask travel_date: do not guess.")
+    lines = [f"The request was WRITTEN on {WEEKDAYS[day.weekday()]} {day.isoformat()}. "
+             "This is not the travel date: the trip was earlier. Resolve relative dates with this calendar:"]
+    names = {1: "yesterday", 2: "the day before yesterday"}
+    for back in range(1, 8):
+        d = day - timedelta(days=back)
+        label = names.get(back, f"{back} days earlier")
+        lines.append(f"- {WEEKDAYS[d.weekday()]} {d.isoformat()} ({label})")
+    lines.append("A weekday name alone (e.g. 'on Monday', 'last Tuesday') means the most recent such day BEFORE the writing day. "
+                 "If the traveler gives an explicit date (e.g. '20 October'), use that date instead.")
+    return "\n".join(lines)
+
+
 def run_agent(request_text, tools):
+    # A message without a "Date:" line gets today's date from the system clock, so the date logic below always works.
+    request_text, _ = with_date_line(request_text)
     # The conversation so far: the instructions, then the traveler's request.
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": request_text},
     ]
+    # Add the calendar of the days before the writing day, worked out in code (dates are easy to get wrong).
+    note = date_note(request_text)
+    if note:
+        messages.append({"role": "user", "content": "[Note from the system, not from the traveler]\n" + note})
     # get the tool descriptions the model can use
     defs = tool_definitions()
     # Notes for this request: claims filed, answers already given, errors in a row, start time, nudge sent.
-    state = {"filed": 0, "answers": {}, "errors": 0, "start": time.time(), "nudged": False}
+    state = {"filed": 0, "answers": {}, "seen": {}, "errors": 0, "start": time.time(), "nudged": False}
 
     # Repeat until a stop rule says we are done
     while not should_stop(messages, tools, state):
