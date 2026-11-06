@@ -4,9 +4,7 @@ Newest first.
 
 ---
 
-## 06/11/2026 - 
-
-### 4. P002: no questions asked, provenance failed
+## 06/11/2026 - improved question asking (fixing P002)
 
 **Problem.** P002 (Karlsruhe to Basel SBB, EC 9) scored 0. Company, train and amount (4.63 EUR) were right, but the model asked 0 questions, so the required topics `ticket_seller` or `ticket_structure`, and `delay_reason`, were missing before the filing (provenance check).
 
