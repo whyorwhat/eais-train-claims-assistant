@@ -4,6 +4,18 @@ Newest first.
 
 ---
 
+## 06/11/2026 - Keep separate-ticket connection claims independent (fixing P024)
+
+**Proposed commit name.** Respect separate ticket contracts when evaluating missed connections.
+
+**Problem.** P024 originally scored 0.75 because of excess questions. A fresh evaluation exposed a more serious error: the assistant filed a 4.13 EUR claim for a later arrival in Stuttgart after missing a connection, despite the traveler explicitly having separate Dortmund–Mannheim and Mannheim–Stuttgart tickets. This scored 0 with a 0.50-point penalty. The first ticket's train arrived only 26 minutes late in Mannheim, and the originally booked onward train was not itself delayed enough to qualify.
+
+**Cause.** The model applied through-ticket final-arrival reasoning across separate transport contracts, attributing the first train's disruption and replacement-journey delay to the second ticket. DB's supplied rules say each ticket is an independent contract and compensation is evaluated separately.
+
+**Solution.** In `team/system.py`, the workflow now establishes ticket boundaries before combining legs. Separate tickets retain their own origin, destination, price and delay assessment even when bought from the same railway. A delay cannot be transferred to an on-time train missed on another ticket unless the retrieved rules explicitly protect that connection. The through-ticket missed-connection procedure is now explicitly conditional on such protection. The prompt also skips replacement-journey questions when they cannot affect the separate-contract decision, and the `file_claim` description reinforces these requirements. No route, company threshold or practice answer is hardcoded.
+
+**Check.** Before the patch, live tests showed P030 and P031 already scored 1/1 with no excess questions. After the patch, P024 scored 1/1 with zero questions and no claim filed, P014 retained 1/1 for its protected through-ticket connection, and P030 and P031 both retained 1/1. Total: 4/4, no excess questions or filing penalties, cost $0.0076. The initial three-request evaluation cost $0.0058. Python syntax and `git diff --check` passed. The verification log is `runs/20261106-130835-8635-system/log.jsonl`.
+
 ## 06/11/2026 - Evaluate missed connections at the final ticket destination (fixing P014)
 
 **Proposed commit name.** Use final arrival delay for through-ticket missed connections.

@@ -115,6 +115,8 @@ def tool_definitions():
              "Before filing, check cause exclusions and ask delay_reason if relevant and not already stated or asked. "
              "A payment_preference answer does not replace a required eligibility answer. "
              "For missed connections, identify the late incoming train that caused the missed connection. "
+             "First establish whether the trains share a through ticket. Do not transfer a delay between separate "
+             "ticket contracts unless the retrieved rules explicitly protect that connection. "
              "Check for acceptance before considering the claim complete.",
              {"company": company,
               "fields": {"type": "object", "additionalProperties": True,
@@ -161,6 +163,16 @@ destination. For a through ticket, compensation depends on the arrival delay at 
 delay of the incoming train at the change station. Look up the relevant train and recorded destination arrival using the train tools (see step 4) BEFORE asking \
 ticket_price, delay_reason or payment_preference. Ask only identification facts first if needed to find the train. \
 The traveler's approximate delay does not replace the recorded delay.
+2b. Establish ticket boundaries BEFORE combining legs. Separate bookings or explicitly separate tickets are \
+separate transport contracts, even if bought from the same railway. Use each ticket's own origin, destination, \
+price and applicable delay rules. If a delayed train on ticket A causes the traveler to miss an on-time train \
+on separate ticket B, do not automatically transfer A's delay or the later replacement arrival to B. Search \
+the company's rules on separate tickets and missed connections; only apply connection protection when those \
+rules explicitly cover the separate contracts. Otherwise, evaluate A's delay at A's destination and the \
+original train on B independently. An on-time train missed because of a separate-ticket delay is not itself \
+a delayed or cancelled service. Do not ask about the replacement journey when it cannot affect compensation \
+under those rules. When every ticket is ineligible, record no_claim with the responsible company; do not \
+invent a claim merely because the overall personal journey ended late.
 3. search_rules (free, does not use the tool budget) to find the company's compensation rules, BEFORE you ask the \
 traveler anything. Query in the \
 documents' language. Find the exact formula: the delay thresholds, the percentages and what they are applied to, \
@@ -202,6 +214,8 @@ or payment_preference unless the rule or the form explicitly depends on it. Ask 
 topic twice, and treat "I don't know." as final. Stop asking once the amount, the company and the eligibility are settled.
 4. Verify the delay with train data: train_stops or find_trains (search each leg of a connection separately). \
 Delay = recorded minus planned time, whole minutes rounded down. Use the data's times, not the traveler's memory. \
+Apply the following missed-connection procedure only within one through-ticket contract or where the retrieved \
+rules establish protection across separate contracts; otherwise use the separate-ticket evaluation in step 2b.
 For a missed connection on a through ticket: look up the originally planned onward train to establish the \
 planned arrival at the final destination. If not already stated, ask train_after_missed_connection (or arrival_time \
 if it resolves the actual onward journey). Look up the train actually taken and its recorded final arrival. \
