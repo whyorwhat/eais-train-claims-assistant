@@ -65,7 +65,9 @@ def tool_definitions():
         tool("ask_traveler",
              "Ask about ONE fact that feeds the compensation formula, decides which company gets the claim, or decides whether a "
              "claim is allowed (e.g. delay_reason, ticket_seller or ticket_structure), and that the request does not already state. "
-             "Verify the train delay before asking price or cause. If the verified delay already rules out every applicable "
+             "Verify the delay at the ticket's FINAL destination before asking price or cause. For missed connections, "
+             "ask train_after_missed_connection or arrival_time when the actual onward journey is missing. "
+             "If the verified final delay already rules out every applicable "
              "compensation rule, skip facts that cannot change that decision. "
              "When cause exclusions can affect the decision, ask delay_reason before filing; an omitted cause is not an unknown answer. "
              "Do not ask arrival_time to confirm an available recorded destination arrival for a direct trip. "
@@ -122,6 +124,8 @@ def tool_definitions():
              "Record that no compensation is owed with the company that would receive the claim. "
              "This does not submit a compensation claim. Give the rule and the reason for declining. "
              "This includes calculated compensation below the applicable minimum payout in that company's rules. "
+             "A short delay at a change station cannot justify delay_below_threshold for a through ticket: "
+             "first establish the planned and actual arrival at the ticket's final destination after any missed connection. "
              "First verify the rules, ask for missing decision facts, and look up the train with train_stops "
              "or a complete find_trains result containing at most five trains.",
              {"company": company,
@@ -152,7 +156,9 @@ Do NOT ask for anything it states.
 note to turn "yesterday", "the day before yesterday", "on Tuesday" into YYYY-MM-DD. Ask travel_date only if the \
 request gives no clue at all.
 2. list_forms / get_form to see which company handles the claim and the exact fields.
-2a. Look up the relevant train and recorded destination arrival using the train tools (see step 4) BEFORE asking \
+2a. Identify the ticket's origin, FINAL destination and any change stations. A change station is not the ticket \
+destination. For a through ticket, compensation depends on the arrival delay at the FINAL destination, not the \
+delay of the incoming train at the change station. Look up the relevant train and recorded destination arrival using the train tools (see step 4) BEFORE asking \
 ticket_price, delay_reason or payment_preference. Ask only identification facts first if needed to find the train. \
 The traveler's approximate delay does not replace the recorded delay.
 3. search_rules (free, does not use the tool budget) to find the company's compensation rules, BEFORE you ask the \
@@ -164,12 +170,15 @@ again with the company filter and terms such as Mindestbetrag, Bagatellgrenze, m
 cause exclusions, make a separate company-filtered search for them, using terms in the documents' language \
 (e.g. außergewöhnliche Umstände, Ausschluss Entschädigung, force majeure, exclusions, circostanze eccezionali). \
 A passage containing the percentage and minimum payout alone is not a complete eligibility check.
-Before asking further questions, compare the verified delay with ALL compensation thresholds applicable to \
+Before asking further questions, compare the verified delay at the ticket's FINAL destination with ALL compensation thresholds applicable to \
 the actual train product and ticket. If the verified delay is below every applicable threshold, and the company \
 and ticket are established, call no_claim with reason delay_below_threshold. Price, cause and payment cannot \
 make that delay qualify: do not ask them just because a claim form contains those fields. Do not apply the \
 threshold of another product (e.g. a high-speed train's bonus to an Intercity). This early decision takes \
-precedence over the cause-question instructions below; still ask any missing fact that could change the decision.
+precedence over the cause-question instructions below; still ask any missing fact that could change the decision. \
+This early stop is NOT allowed based only on an intermediate leg's delay. If a connection was missed, resolve \
+the onward journey and final arrival first: even a small incoming delay can cause a compensable final delay. \
+An unresolved final delay is missing information to investigate, not evidence that nothing is owed.
 3b. Ask the traveler for a fact when it (a) feeds your formula, OR (b) decides WHICH company receives the claim, \
 OR (c) decides WHETHER a claim is allowed at all, and the request does not already state it. Typical cases: \
 ticket_price when the verified delay can qualify and compensation is a share of the price or a payable claim's form asks for it; \
@@ -193,6 +202,12 @@ or payment_preference unless the rule or the form explicitly depends on it. Ask 
 topic twice, and treat "I don't know." as final. Stop asking once the amount, the company and the eligibility are settled.
 4. Verify the delay with train data: train_stops or find_trains (search each leg of a connection separately). \
 Delay = recorded minus planned time, whole minutes rounded down. Use the data's times, not the traveler's memory. \
+For a missed connection on a through ticket: look up the originally planned onward train to establish the \
+planned arrival at the final destination. If not already stated, ask train_after_missed_connection (or arrival_time \
+if it resolves the actual onward journey). Look up the train actually taken and its recorded final arrival. \
+Calculate final delay as ACTUAL onward arrival minus ORIGINALLY PLANNED onward arrival; never use only the \
+incoming train's delay or the replacement train's own arr_delay_min. Ask ticket_price and any required cause \
+question if the resulting final delay can qualify. Keep the late incoming train as the train on the claim.
 For a direct trip with a recorded arrival at the ticket destination, do not ask arrival_time to confirm or \
 override it, even if the traveler estimated a different delay. If the train identity is genuinely uncertain, \
 resolve the identity with date, route and planned departure searches rather than asking for a remembered arrival. \

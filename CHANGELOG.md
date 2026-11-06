@@ -4,6 +4,18 @@ Newest first.
 
 ---
 
+## 06/11/2026 - Evaluate missed connections at the final ticket destination (fixing P014)
+
+**Proposed commit name.** Use final arrival delay for through-ticket missed connections.
+
+**Problem.** P014 scored 0 with a further 0.50-point penalty in the full practice run. The traveler had a through ticket from Frankfurt to Würzburg via Köln and missed the connection. The assistant looked up only the incoming ICE 314, saw a 13-minute delay in Köln, and incorrectly recorded `no_claim` without establishing the final arrival in Würzburg.
+
+**Cause.** The early-stop rule introduced to avoid unnecessary questions in P039 did not sufficiently distinguish a direct trip's destination from an intermediate change station. A small delay on the incoming leg does not rule out a large final delay after a missed connection. Missing final-arrival information was incorrectly treated as evidence that the compensation threshold was not met.
+
+**Solution.** In `team/system.py`, the prompt now explicitly identifies the ticket's final destination and limits below-threshold early stopping to the verified delay there. For missed connections on a through ticket, it requires looking up the originally planned onward train, asking about the actual onward journey when missing, and calculating the recorded actual final arrival minus the originally planned final arrival. The replacement train's own delay and the incoming train's delay at the change station are not substitutes. The incoming late train remains the train on the claim. The `ask_traveler` and `no_claim` descriptions reinforce this distinction without hardcoding P014's route or amounts.
+
+**Check.** In a live targeted rerun, P014 scored 1/1 with no penalty: the assistant established a final delay of 126 minutes, asked the three required topics, and filed an accepted 28.00 EUR claim with DB using ICE 314. P039, P041 and P043 also scored 1/1; P039 asked zero questions. Total: 4/4, no extra filings or excess questions, cost $0.0066. P041's payment preference did not match the expected value, but payment is not scored. Python syntax and `git diff --check` passed. The test log is `runs/20261106-130144-4404-system/log.jsonl`.
+
 ## 06/11/2026 - Verify delay before asking unnecessary questions (addressing P039)
 
 **Proposed commit name.** Check train delay before requesting compensation facts.
