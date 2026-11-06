@@ -9,6 +9,7 @@ import json
 import re
 import time
 from datetime import date, timedelta
+from decimal import Decimal, InvalidOperation
 
 from rule_search import RuleSearch, build_rule_index as _build_rule_index
 
@@ -64,6 +65,7 @@ def tool_definitions():
         tool("ask_traveler",
              "Ask about ONE fact that feeds the compensation formula, decides which company gets the claim, or decides whether a "
              "claim is allowed (e.g. delay_reason, ticket_seller or ticket_structure), and that the request does not already state. "
+             "When cause exclusions apply, ask delay_reason before filing; an omitted cause is not an unknown answer. "
              "Questions are limited: skip facts that change nothing, do not repeat a topic, and do not ask before reading the rules.",
              {"topic": {
                  "type": "string",
@@ -105,6 +107,8 @@ def tool_definitions():
              "Use the traveler's ticket price and a train found earlier in this request. "
              "Before filing, compare the calculated compensation with the applicable minimum payout in the company's rules. "
              "If it is below that minimum, call no_claim instead. "
+             "Before filing, check cause exclusions and ask delay_reason if relevant and not already stated or asked. "
+             "A payment_preference answer does not replace a required eligibility answer. "
              "For missed connections, identify the late incoming train that caused the missed connection. "
              "Check for acceptance before considering the claim complete.",
              {"company": company,
@@ -113,10 +117,20 @@ def tool_definitions():
              ["company", "fields"]),
         tool("no_claim",
              "Record that no compensation is owed with the company that would receive the claim. "
+             "This does not submit a compensation claim. Give the rule and the reason for declining. "
              "This includes calculated compensation below the applicable minimum payout in that company's rules. "
              "First verify the rules, ask for missing decision facts, and look up the train with train_stops "
              "or a complete find_trains result containing at most five trains.",
-             {"company": company}, ["company"]),
+             {"company": company,
+              "reason": {"type": "string", "enum": ["below_minimum", "delay_below_threshold",
+                                                     "cause_exclusion", "other_rule_exclusion"]},
+              "rule": text("Explain the applicable retrieved rule and why nothing is payable."),
+              "compensation_amount": {"type": "number", "minimum": 0,
+                                      "description": "Required for below_minimum: calculated compensation, not ticket price."},
+              "minimum_payout": {"type": "number", "minimum": 0,
+                                 "description": "Required for below_minimum: the rule's minimum payout, in the same currency."},
+              "cause_evidence": text("Required for cause_exclusion: exact words from the request or delay_reason answer establishing the excluded cause. An unknown cause is not evidence.")},
+             ["company", "reason", "rule"]),
     ]
 
 
@@ -140,11 +154,22 @@ traveler anything. Query in the \
 documents' language. Find the exact formula: the delay thresholds, the percentages and what they are applied to, \
 AND the applicable minimum payout, its currency and any exclusions. If the minimum payout is unclear, search \
 again with the company filter and terms such as Mindestbetrag, Bagatellgrenze, minimum payout or montant minimum.
+3a. Check eligibility separately from the amount. If the retrieved passages do not establish the applicable \
+cause exclusions, make a separate company-filtered search for them, using terms in the documents' language \
+(e.g. außergewöhnliche Umstände, Ausschluss Entschädigung, force majeure, exclusions, circostanze eccezionali). \
+A passage containing the percentage and minimum payout alone is not a complete eligibility check.
 3b. Ask the traveler for a fact when it (a) feeds your formula, OR (b) decides WHICH company receives the claim, \
 OR (c) decides WHETHER a claim is allowed at all, and the request does not already state it. Typical cases: \
 ticket_price when the compensation is a share of the price or the form asks for it; \
 delay_reason whenever the rules say compensation depends on the cause (force majeure, strikes, weather, exclusions) \
 - ask it before you file or decline, even if the amount does not depend on it; \
+distinguish NOT STATED AND NOT ASKED from ASKED AND ANSWERED UNKNOWN: if the cause is not stated and you have \
+not asked delay_reason yet, you MUST ask it when cause exclusions apply. Never assume the traveler does not know \
+just because the initial request omits the cause; \
+if the traveler does not know the delay's cause or heard no announcement, treat the cause as unknown. \
+An unknown cause alone is NOT grounds for no_claim. Apply a cause-based exclusion only when the reported \
+facts match an exclusion in the company's rules. Otherwise, continue with the claim if the other conditions \
+are satisfied. Do not ask delay_reason again after an unknown answer; \
 ticket_structure or ticket_seller when the trip is international or cross-border, has a change, or the claim could go \
 to more than one company (who sold the ticket and whether it is one through ticket decide the company and the ticket); \
 train_after_missed_connection or arrival_time for a missed connection; departure_time when the train is unclear; \
@@ -166,6 +191,12 @@ not guarantee a payout. If the compensation is below the minimum, do NOT file a 
 after verifying the required train data and missing decision facts. Do not round the compensation up to the minimum. \
 For example, if the rules say amounts below EUR 4 are not paid, EUR 11.90 at 25% gives EUR 2.98, so call no_claim. \
 Apply the actual company's rule; do not assume every company has the same minimum.
+If compensation meets the applicable minimum and no exclusion is established, use file_claim, not no_claim. \
+For example, EUR 16.90 at 25% gives EUR 4.23, which meets a EUR 4 minimum.
+5c. Before file_claim, review each missing fact needed for the amount, company or eligibility. Each must already \
+have an ask_traveler answer, including an explicit unknown answer where applicable. In particular, if cause \
+exclusions apply and the request gives no cause, ask delay_reason BEFORE filing, even when the price, train and \
+amount are already known. Asking payment_preference does not satisfy this requirement.
 6. Only if compensation is payable after step 5b, file_claim once per company and ticket, for the total amount, with the exact fields from get_form. \
 The train on the form is the first late or cancelled train that caused the late arrival (for a missed connection, \
 the late incoming train). If the filing is rejected, fix the fields and retry.
@@ -190,6 +221,39 @@ def _clip(result):
 def _is_error(result):
     # The tools report problems as a dict like {"error": "reason"}.
     return isinstance(result, dict) and "error" in result
+
+
+def validate_no_claim(args, state):
+    """Validate the model's reason before making an irreversible scored declaration."""
+    reason = args.get("reason")
+    if reason not in ("below_minimum", "delay_below_threshold", "cause_exclusion", "other_rule_exclusion"):
+        return "Choose a specific no_claim reason. Use file_claim to request payable compensation."
+    if not isinstance(args.get("rule"), str) or not args["rule"].strip():
+        return "Explain the retrieved rule that establishes no compensation is payable."
+    if reason == "below_minimum":
+        try:
+            amount = Decimal(str(args["compensation_amount"]))
+            minimum = Decimal(str(args["minimum_payout"]))
+        except (KeyError, InvalidOperation, ValueError):
+            return "Provide compensation_amount and minimum_payout in the same currency."
+        if not amount.is_finite() or not minimum.is_finite() or amount < 0 or minimum < 0:
+            return "Amounts must be finite and non-negative."
+        if amount >= minimum:
+            return "Compensation meets the minimum. Complete eligibility checks and use file_claim if eligible."
+    if reason == "cause_exclusion":
+        evidence = args.get("cause_evidence")
+        if not isinstance(evidence, str) or not evidence.strip():
+            return "Quote the traveler's excluded cause; ask delay_reason if the cause is missing."
+        evidence = " ".join(_fold(evidence).split())
+        unknown = ("don't know", "do not know", "unknown", "no announcement", "heard no",
+                   "keine durchsage", "nicht bekannt", "weiss nicht", "weiß nicht",
+                   "je ne sais pas", "pas entendu", "aucune annonce", "non so", "non ho sentito")
+        if any(phrase in evidence for phrase in unknown):
+            return "An unknown cause is not an exclusion. Use file_claim if other conditions are satisfied."
+        sources = [state.get("request_text", ""), state["answers"].get("delay_reason", "")]
+        if not any(evidence in " ".join(_fold(source).split()) for source in sources):
+            return "The excluded cause must come from the traveler, not from a rule's example."
+    return None
 
 
 def dispatch(call, tools, state):
@@ -232,6 +296,12 @@ def dispatch(call, tools, state):
         # Only these names are allowed, so the model cannot call anything else.
         if name in ("departures", "find_trains", "train_stops", "list_forms", "get_form",
                     "file_claim", "no_claim"):
+            if name == "no_claim":
+                problem = validate_no_claim(args, state)
+                if problem:
+                    return {"error": problem, "status": "not_recorded"}
+                # These decision fields belong to our wrapper, not the course tool API.
+                args = {"company": args["company"]}
             # Reading tools give the same answer for the same arguments, so an exact repeat is served from memory:
             # it costs no tool call. (file_claim and no_claim are never repeated this way.)
             key = (name, json.dumps(args, sort_keys=True, default=str))
@@ -356,6 +426,7 @@ def run_agent(request_text, tools):
     defs = tool_definitions()
     # Notes for this request: claims filed, answers already given, errors in a row, start time, nudge sent.
     state = {"filed": 0, "answers": {}, "seen": {}, "errors": 0, "start": time.time(), "nudged": False}
+    state["request_text"] = request_text
 
     # Repeat until a stop rule says we are done
     while not should_stop(messages, tools, state):

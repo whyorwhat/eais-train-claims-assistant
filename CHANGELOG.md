@@ -4,6 +4,18 @@ Newest first.
 
 ---
 
+## 06/11/2026 - Validate no_claim decisions before recording (addressing P041)
+
+**Proposed commit name.** Validate no-claim reasons and compensation thresholds.
+
+**Problem.** P041 (Mannheim Hbf to Stuttgart Hbf, ICE 225) repeatedly scored -0.50 because the assistant called `no_claim("DB")` despite correctly calculating 4.23 EUR compensation for a 97-minute delay on a 16.90 EUR ticket. This exceeds DB's 4 EUR minimum. Another attempt filed the correct amount but scored 0 because it asked `payment_preference` instead of the required `delay_reason`.
+
+**Cause.** Prompt instructions alone did not reliably control the final action. The model sometimes treated an unknown delay cause (the traveler heard no announcement) as grounds to decline, or skipped the cause question entirely. The dispatcher previously forwarded `no_claim` without checking the decision behind it.
+
+**Solution.** In `team/system.py`, the prompt now distinguishes a cause that has not been asked about from an explicit unknown answer, requires checking cause exclusions separately, and reviews required questions before filing. The `no_claim` tool definition now requests a reason and the applicable rule, plus compensation and minimum payout for a below-minimum decision, or traveler evidence for a cause exclusion. New `validate_no_claim()` checks these fields before dispatch: it rejects missing reasons or rule explanations, invalid amounts, below-minimum decisions where compensation meets or exceeds the supplied minimum, unknown-cause evidence, and cause evidence not quoted from the request or the stored traveler answer. Rejected decisions return an error to the model without calling the course tool. Valid decisions forward only `company`, preserving the course API. The minimum remains supplied from the retrieved company rules; no DB-specific threshold is hardcoded.
+
+**Check.** Offline dispatch checks passed: 2.98 EUR below a 4 EUR minimum was allowed; 4.00 EUR and 4.23 EUR were blocked as below-minimum reasons; unexplained decisions were blocked; German, Italian and English unknown-cause answers were rejected as exclusion evidence; a reported excluded cause was allowed, while invented evidence was blocked. `git diff --check` passed. These checks validate the guard, not the full model-driven workflow; a live rerun of P041 and P043 remains necessary because course credentials were unavailable in this session.
+
 ## 06/11/2026 - Check minimum payout before filing (fixing P043)
 
 **Proposed commit name.** Check minimum compensation payout before filing.
