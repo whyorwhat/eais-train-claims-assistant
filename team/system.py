@@ -103,6 +103,8 @@ def tool_definitions():
         tool("file_claim",
              "File one claim per company and ticket using the exact fields from get_form. "
              "Use the traveler's ticket price and a train found earlier in this request. "
+             "Before filing, compare the calculated compensation with the applicable minimum payout in the company's rules. "
+             "If it is below that minimum, call no_claim instead. "
              "For missed connections, identify the late incoming train that caused the missed connection. "
              "Check for acceptance before considering the claim complete.",
              {"company": company,
@@ -111,6 +113,7 @@ def tool_definitions():
              ["company", "fields"]),
         tool("no_claim",
              "Record that no compensation is owed with the company that would receive the claim. "
+             "This includes calculated compensation below the applicable minimum payout in that company's rules. "
              "First verify the rules, ask for missing decision facts, and look up the train with train_stops "
              "or a complete find_trains result containing at most five trains.",
              {"company": company}, ["company"]),
@@ -134,7 +137,9 @@ request gives no clue at all.
 2. list_forms / get_form to see which company handles the claim and the exact fields.
 3. search_rules (free, does not use the tool budget) to find the company's compensation rules, BEFORE you ask the \
 traveler anything. Query in the \
-documents' language. Find the exact formula: the delay thresholds, the percentages and what they are applied to.
+documents' language. Find the exact formula: the delay thresholds, the percentages and what they are applied to, \
+AND the applicable minimum payout, its currency and any exclusions. If the minimum payout is unclear, search \
+again with the company filter and terms such as Mindestbetrag, Bagatellgrenze, minimum payout or montant minimum.
 3b. Ask the traveler for a fact when it (a) feeds your formula, OR (b) decides WHICH company receives the claim, \
 OR (c) decides WHETHER a claim is allowed at all, and the request does not already state it. Typical cases: \
 ticket_price when the compensation is a share of the price or the form asks for it; \
@@ -155,7 +160,13 @@ Geneve/Frankfurt Hbf/Strasbourg/Stuttgart Hbf 8; Milano C./Muenchen Hbf/Lyon Par
 Paris stations/Roma Termini 15. If the traveler does not know the train taken after, use the first direct train that \
 leaves at least the minimum change time after the late arrival (never a cancelled one).
 5. Compute the amount under the company's rules from the price the traveler paid, in the currency paid.
-6. file_claim once per company and ticket, for the total amount, with the exact fields from get_form. \
+5b. BEFORE filing, compare the calculated COMPENSATION (not the ticket price) with the applicable minimum payout \
+found in the company's rules, following their rounding and boundary conditions. A qualifying delay alone does \
+not guarantee a payout. If the compensation is below the minimum, do NOT file a claim: call no_claim(company) \
+after verifying the required train data and missing decision facts. Do not round the compensation up to the minimum. \
+For example, if the rules say amounts below EUR 4 are not paid, EUR 11.90 at 25% gives EUR 2.98, so call no_claim. \
+Apply the actual company's rule; do not assume every company has the same minimum.
+6. Only if compensation is payable after step 5b, file_claim once per company and ticket, for the total amount, with the exact fields from get_form. \
 The train on the form is the first late or cancelled train that caused the late arrival (for a missed connection, \
 the late incoming train). If the filing is rejected, fix the fields and retry.
 7. Before deciding that nothing is owed, check that the data matches the story. If the traveler says the train was \
