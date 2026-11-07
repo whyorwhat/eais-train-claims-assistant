@@ -85,7 +85,8 @@ def tool_definitions():
               "from_time": from_time, "to_time": to_time},
              ["station", "date", "from_time", "to_time"]),
         tool("find_trains",
-             "Find direct trains between two stations and their recorded delays. Search each leg separately for connections.",
+             "Find direct trains between two stations and their recorded delays. Search each leg separately for connections. "
+             "For an onward leg after a missed connection, start the window at or before the connection's planned departure so the missed train appears.",
              {"origin": text("Departure station name."),
               "destination": text("Arrival station name."), "date": date,
               "from_time": from_time, "to_time": to_time},
@@ -136,6 +137,11 @@ def tool_definitions():
               "rule": text("Explain the applicable retrieved rule and why nothing is payable."),
               "compensation_amount": {"type": "number", "minimum": 0,
                                       "description": "Required for below_minimum: calculated compensation, not ticket price."},
+              "final_delay_minutes": {"type": "number", "minimum": 0,
+                                      "description": "Required for delay_below_threshold: actual minus PLANNED arrival at the ticket's final destination. For a missed connection the planned arrival is that of the originally booked onward train, not of the train taken."},
+              "threshold_minutes": {"type": "number", "minimum": 0,
+                                    "description": "Required for delay_below_threshold: the lowest delay threshold that applies to this train and ticket."},
+              "planned_arrival_train": text("Required for delay_below_threshold: the train whose planned arrival you used."),
               "minimum_payout": {"type": "number", "minimum": 0,
                                  "description": "Required for below_minimum: the rule's minimum payout, in the same currency."},
               "cause_evidence": text("Required for cause_exclusion: exact words from the request or delay_reason answer establishing the excluded cause. An unknown cause is not evidence.")},
@@ -257,10 +263,18 @@ Delay = recorded minus planned time, whole minutes rounded down. Use the data's 
 Apply the following missed-connection procedure only within one through-ticket contract or where the retrieved \
 rules establish protection across separate contracts; otherwise use the separate-ticket evaluation in step 2b.
 For a missed connection on a through ticket: look up the originally planned onward train to establish the \
-planned arrival at the final destination. If not already stated, ask train_after_missed_connection (or arrival_time \
+planned arrival at the final destination. Search the onward leg with a window that STARTS AT OR BEFORE the connection's \
+planned departure (the time the traveler gives, or the incoming train's planned arrival at the change station), \
+never after the late arrival: a window that starts later hides the missed train, and you would then use the wrong \
+train's planned arrival. First note the missed train and its planned arrival; only then look at the trains after it. If not already stated, ask train_after_missed_connection (or arrival_time \
 if it resolves the actual onward journey). Look up the train actually taken and its recorded final arrival. \
 Calculate final delay as ACTUAL onward arrival minus ORIGINALLY PLANNED onward arrival; never use only the \
-incoming train's delay or the replacement train's own arr_delay_min. Ask ticket_price and any required cause \
+incoming train's delay or the replacement train's own arr_delay_min. The PLANNED arrival always belongs to the \
+originally booked onward train (the one the traveler missed), never to the train actually taken: if the traveler \
+took a later train, its own planned arrival (and its own arr_delay_min) is irrelevant. Worked pattern: missed train \
+planned 21:15; train taken arrived 23:01 -> final delay 106 min, even though the train taken was only 46 min late \
+against its own timetable. If the traveler only states an arrival time, use that as the ACTUAL arrival and still \
+subtract the missed train's planned arrival. Ask ticket_price and any required cause \
 question if the resulting final delay can qualify. Keep the late incoming train as the train on the claim.
 For a direct trip with a recorded arrival at the ticket destination, do not ask arrival_time to confirm or \
 override it, even if the traveler estimated a different delay. If the train identity is genuinely uncertain, \
@@ -380,6 +394,25 @@ def validate_no_claim(args, state):
             return "Amounts must be finite and non-negative."
         if amount >= minimum:
             return "Compensation meets the minimum. Complete eligibility checks and use file_claim if eligible."
+    # Declining because the delay is under the compensation threshold (the same idea as the below_minimum check above):
+    # the model must give the numbers behind its decision, so we can reject an inconsistent one.
+    if reason == "delay_below_threshold":
+        # Both numbers are required and must be readable as numbers (a missing or non-numeric value is an error).
+        try:
+            delay = Decimal(str(args["final_delay_minutes"]))
+            threshold = Decimal(str(args["threshold_minutes"]))
+        except (KeyError, InvalidOperation, ValueError):
+            return "Provide final_delay_minutes, threshold_minutes and planned_arrival_train."
+        # The model must name the train whose planned arrival it used. This makes it face the choice (after a missed
+        # connection it must be the originally booked onward train); we cannot check that the choice is right.
+        if not isinstance(args.get("planned_arrival_train"), str) or not args["planned_arrival_train"].strip():
+            return "Name planned_arrival_train. For a missed connection it is the originally booked onward train, not the train taken."
+        # Sanity limits: no infinity/NaN, no negative delay, and a threshold of 0 would make every delay "reach" it.
+        if not delay.is_finite() or not threshold.is_finite() or delay < 0 or threshold <= 0:
+            return "Delay and threshold must be finite numbers."
+        # The core check: if the model's own delay reaches the threshold, declining contradicts itself.
+        if delay >= threshold:
+            return "The delay reaches the threshold. Compute the amount and use file_claim if eligible."
     if reason == "cause_exclusion":
         evidence = args.get("cause_evidence")
         if not isinstance(evidence, str) or not evidence.strip():

@@ -4,6 +4,26 @@ Newest first.
 
 ---
 
+## 06/11/2026 - Fix P038 missed-connection reference train and validate delay_below_threshold declines
+
+**Proposed commit name.** Fix P038 reference train after a missed connection and validate delay_below_threshold declines.
+
+**Problem.** P038 (missed connection Stuttgart-Köln-Hamburg) was flaky. In a failing rerun (score 0, 0.50 penalty) the assistant searched the onward leg from 17:23, after the late arrival, so the missed ICE 106 (planned 21:15) never appeared. It took the replacement ICE 516's own planned arrival (22:15) as the reference and recorded `no_claim` for a 45-46 minute delay. The correct reference is the missed ICE 106, giving 106 minutes and a 22.75 EUR claim, which a passing run (search from 17:00) did file. The `delay_below_threshold` decline was also unchecked, and it named no train, so the wrong reference could not be seen.
+
+**Cause.** Step 4 did not fix the onward-leg search window or say whose planned arrival to subtract. A search window starting after the late arrival hides the missed train.
+
+**Solution.** In `team/system.py`:
+- `P_VERIFY_DELAY` (step 4): search the onward leg with a window that starts at or before the connection's planned departure, never after the late arrival, and note the missed train and its planned arrival first. The planned arrival always belongs to the originally booked onward train, never to the train taken. A worked pattern is included (missed train planned 21:15, train taken arrives 23:01, final delay 106 min). A traveler-stated arrival time is the actual arrival only.
+- `find_trains` tool description: same search-window rule for an onward leg.
+- `no_claim` schema: `delay_below_threshold` now requires `final_delay_minutes`, `threshold_minutes` and `planned_arrival_train`.
+- `validate_no_claim()`: rejects missing or non-numeric values, an empty `planned_arrival_train`, non-finite or negative delays, a threshold of 0 or less, and any delay at or above the threshold.
+
+**Limit.** The validator forces the model to name the train it used but cannot prove it chose the right one.
+
+**Check.** Python syntax parses. The reruns of P038 are not yet confirmed; a full 36-case run is still needed to check that the stricter `no_claim` fields do not cause extra failed declines.
+
+---
+
 ## 06/11/2026 - Enforce minimum payout, tier choice, travel date and train identification (fixing P003, P032, P038, P045, P025)
 
 **Proposed commit name.** Tighten minimum-payout, tier, date and train-identification rules in the prompt.
