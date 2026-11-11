@@ -441,9 +441,11 @@ fields and retry. If the request states the cause or the ticket, pass the exact 
 P_SANITY_CHECK = """7. Before deciding that nothing is owed, check that the data matches the story. If the traveler says the train was \
 late but the data shows it on time, you most likely have the wrong date or train: re-check the date with the calendar \
 note and search again. A recorded delay far from the traveler's account (e.g. 16 min recorded against about \
-65 reported) is a mismatch: do NOT call no_claim on it. If the trip date was not stated, ask travel_date (never \
-scan days yourself); otherwise search the neighbouring days and the other trains of that route. Record no_claim for \
-a mismatch only after that. \
+65 reported) is a mismatch ONLY when the date or the train is not pinned down by the request. If the trip date was \
+not stated, ask travel_date (never scan days yourself). If the traveler gave the date AND the planned departure \
+time or train number and exactly one recorded train matches, that train is the right one: the recorded delay \
+stands, even when the traveler's estimate differs. Do not hunt for another train or day, and do not stop without a \
+decision: below every threshold means no_claim, otherwise file_claim. \
 If no compensation is owed, call no_claim with the company that would receive the claim, \
 after verifying rules and train data."""
 
@@ -644,6 +646,33 @@ def operator_note(tools, state, operators, attach_rules):
             + ("\n\n" + "\n\n".join(attachments) if attachments else ""))
 
 
+# Words that name the day of a trip, in the four languages of the requests (compared after _fold(): no accents).
+_RELATIVE_DAYS = ("yesterday", "today", "day before yesterday", "gestern", "vorgestern", "heute", "hier", "avant-hier",
+                  "aujourd'hui", "ieri", "altro ieri", "altroieri", "oggi")
+_WEEKDAY_NAMES = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+                  "montag", "dienstag", "mittwoch", "donnerstag", "freitag", "samstag", "sonntag",
+                  "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche",
+                  "lunedi", "martedi", "mercoledi", "giovedi", "venerdi", "sabato", "domenica")
+
+
+def request_names_trip_day(text):
+    """True if the request body (without the "Date:" line, which is the writing day) names the day of the trip:
+    a weekday, a relative day (yesterday...), a month name or a numeric date. Used to decide whether travel_date
+    must be asked before any train search."""
+    lines = text.splitlines()
+    body = " ".join(line for i, line in enumerate(lines) if not (i < 5 and re.match(
+        r"\s*(date|datum|data)\s*:", _fold(line))))
+    folded = " ".join(_fold(body).split())
+    words = set(re.findall(r"[a-z']+", folded))
+    if any(day in folded for day in _RELATIVE_DAYS if " " in day or "'" in day):
+        return True
+    if words & {d for d in _RELATIVE_DAYS if " " not in d and "'" not in d}:
+        return True
+    if words & set(_WEEKDAY_NAMES) or words & set(MONTHS):
+        return True
+    return bool(re.search(r"\b\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\b|\b\d{4}-\d{2}-\d{2}\b", folded))
+
+
 def prefiling_problem(name, args, state):
     """Facts that must be asked (or be stated in the request) before file_claim or no_claim. Returns a message for the
     model, or None when the call may go ahead. Each check fires at most twice, so it can never block a request."""
@@ -778,6 +807,15 @@ def dispatch(call, tools, state):
                     problem = prefiling_problem(name, args, state) or cancelled_train_problem(name, args, state)
                     if problem:
                         return {"error": problem, "status": "not_filed" if name == "file_claim" else "not_recorded"}
+            # No train search with a guessed date: when the request names no trip day, the traveler must give it first.
+            # (Fires at most twice, so it can never block a request; it costs no tool call.)
+            if (name in ("departures", "find_trains", "train_stops") and not state["questions_closed"]
+                    and not state["date_named"] and "travel_date" not in state["answers"]
+                    and state["gates"]["date"] < 2):
+                state["gates"]["date"] += 1
+                return {"error": "The request names no day for the trip (the Date line is only the writing day). "
+                                 "Call ask_traveler(travel_date) first; do not guess or scan dates.",
+                        "status": "not_searched"}
             if name == "no_claim":
                 problem = validate_no_claim(args, state)
                 if problem:
@@ -931,7 +969,8 @@ def run_agent(request_text, tools):
         "trains": {}, "operators": {},          # trains and operators seen in train searches
         "forms": set(), "train_fields": {},     # companies with a form; train fields of the forms read
         "rules_given": set(), "rules_attached": set(),
-        "gates": {"cause": 0, "ticket": 0, "rules": 0, "cancelled": False},
+        "gates": {"cause": 0, "ticket": 0, "rules": 0, "cancelled": False, "date": 0},
+        "date_named": request_names_trip_day(request_text),   # the request itself says which day the trip was
         "rules_read": False,                    # search_rules was called, or an unseen company's rules were attached
         "questions_closed": False, "notes": [], "last_call_warned": False,
     })

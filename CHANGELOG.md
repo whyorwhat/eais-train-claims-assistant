@@ -4,6 +4,18 @@ Newest first.
 
 ---
 
+## 11/11/2026 - Ask travel_date before train searches and limit the delay-mismatch rule to unpinned trains
+
+**Problem.** Full run scored 33.5/36 with two failures. P032 (-0.50): the request names no trip day; the model guessed 2026-10-22, scanned 21 and 23 Oct itself, found 16, 12 and 0 min delays and recorded `no_claim` without asking `travel_date`. P039 (0): the traveler gave the date and the 16:31 Intercity; the record shows 51 min (below Trenitalia's 60) against "over an hour" reported. The assistant treated the gap as a mismatch, searched other trains and days, found a different train with 68 min and ended with neither a claim nor a `no_claim`.
+
+**Cause.** P032: the prompt rule "ask travel_date first" is only advice and the model ignored it; the step 7 text "search the neighbouring days" also invited the scan. P039: the mismatch rule added for P032 was too broad. It fired although the date and departure time identified exactly one train.
+
+**Solution.** In `team/system.py`: (1) `request_names_trip_day()` checks whether the request body, without the "Date:" line, names a weekday, a relative day, a month or a numeric date. If not, `dispatch` makes `find_trains`, `departures` and `train_stops` return an error telling the model to call `ask_traveler(travel_date)` first. It costs no tool call and fires at most twice, like the existing gates. (2) Step 7 now treats a delay gap as a mismatch only when the date or train is not pinned down; with date and departure time or train number matching exactly one recorded train, the recorded delay stands and the model must decide.
+
+**Check.** Offline only: the date detector returns "no day named" for P032 and a price/time-only text, and "named" for P003, P025, P038, P039 and P045 and for a "hier" request. `team/system.py` parses. Model reruns of P032 and P039, then a full 36-case run, are still needed.
+
+---
+
 ## 11/11/2026 - Generalize to unseen companies and cancelled connections (checkpoint's hidden-request feedback)
 
 ### 1. Wrong train on the claim when a connection was cancelled
