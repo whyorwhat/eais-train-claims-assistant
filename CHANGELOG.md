@@ -66,6 +66,8 @@ At first we told the model which company owns *every* operator. That broke pract
 
 **Check.** 36/36 on the full practice run, previously 34.5, with no question over the limit (cost $0.075). The new-company fixes were tested only with an invented stub company; they can only be truly tested on the Gradescope quick score.
 
+**Note.** We also tried removing the lists of known companies (`KNOWN_COMPANIES`, `NO_CAUSE_COMPANIES`, `KNOWN_RULE_OWNERS`) so that every company gets the same checks. It made the results worse on both test sets: 32.5 of 36 on the practice requests and 8.75 and 9.00 of 10 on the quick score, against 10.00 of 10 twice for this version. So we kept the lists.
+
 ---
 
 ## 06/11/2026 - Fix P038 missed-connection reference train and validate delay_below_threshold declines
