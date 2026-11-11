@@ -30,10 +30,61 @@ def build_rule_index(tools):
     return _build_rule_index(tools)
 
 
-def search_rules(tools, query, company=None, top_k=5):
-    """Load the cached index and return relevant rule passages."""
-    index = RuleSearch(tools.cache_dir)
-    return index.search(query, company=company, top_k=top_k)
+_INDEX = None   # the rule index, loaded once per request (each request is its own process)
+
+
+def rule_index(tools):
+    """Load the cached index once. If setup left no index, RuleSearch builds one in memory from the documents."""
+    global _INDEX
+    if _INDEX is None:
+        _INDEX = RuleSearch(tools.cache_dir, tools)
+    return _INDEX
+
+
+def resolve_rule_company(tools, name):
+    """The index's (normalized) company for a name the model or the train data uses, or None.
+
+    The train data calls a company by its operator name (e.g. 'DB Regio'), which can differ from the name on its
+    documents and form. tools.list_rule_documents(company=...) knows these names and is free, so we ask it when our
+    own index does not recognise the name."""
+    index = rule_index(tools)
+    try:
+        listing = tools.list_rule_documents(company=name)
+        docs = listing.get("documents") if isinstance(listing, dict) else None
+        if docs:
+            found = index.resolve_company(docs[0]["company"])
+            if found:
+                return found
+    except Exception:
+        pass
+    return index.resolve_company(name)
+
+
+def search_rules(tools, query, company=None, top_k=5, state=None):
+    """Return relevant rule passages. For a small company (all its documents fit in one answer) the first search
+    returns its COMPLETE rules, so nothing is missed for companies we have never seen."""
+    index = rule_index(tools)
+    note = None
+    if company:
+        resolved = resolve_rule_company(tools, company)
+        if resolved is None:
+            note = (f"No rule documents under the company name '{company}'. Companies with documents: "
+                    + ", ".join(sorted(index.company_names.values())) + ". Showing results from all companies.")
+            company = None
+        else:
+            company = index.company_names[resolved]
+            full = index.full_text(resolved)
+            if full is not None and state is not None:
+                if resolved in state["rules_given"]:
+                    note = f"The COMPLETE rules of {company} were already given above; reread them. Matching passages:"
+                else:
+                    state["rules_given"].add(resolved)
+                    return {"company": company, "complete_rules": full,
+                            "note": f"These are ALL rule documents of {company}. Read every tier, minimum, cause "
+                                    "condition and ticket condition; laws and other companies' rules apply only "
+                                    "where these documents say so or are silent."}
+    passages = index.search(query, company=company, top_k=top_k)
+    return {"note": note, "passages": passages} if note else passages
 
 
 def tool_definitions():
@@ -60,6 +111,12 @@ def tool_definitions():
     date = text("Travel date in YYYY-MM-DD format.")
     from_time = text("Start of the planned departure window, HH:MM.")
     to_time = text("End of the planned departure window, HH:MM.")
+
+    cause_quote = text("Only if the REQUEST itself states the cause of the delay: the exact words from the request. "
+                       "Leave out otherwise; then delay_reason must have been asked.")
+    ticket_quote = text("Only if the REQUEST itself states the ticket (one through/single/return ticket or separate "
+                        "tickets, its type or tariff, or where it was bought): the exact words from the request. "
+                        "Leave out otherwise; then ticket_structure must have been asked.")
 
     return [
         tool("ask_traveler",
@@ -98,7 +155,10 @@ def tool_definitions():
              ["train", "date"]),
         tool("search_rules",
              "Search railway rules using keywords in the documents' language. Returns source passages. "
-             "Omit company to include laws and cross-border rules; company filters match document company names exactly, ignoring case and accents.",
+             "Free: it does not use the tool budget, but each turn does count, so batch it with other calls. "
+             "With a company, results are limited to that company's documents (a train operator name also works); for a "
+             "small company the first call returns its COMPLETE rules. "
+             "Omit company to include laws, tariff and cross-border rules.",
              {"query": text("Keywords describing the applicable compensation rule."),
               "company": company,
               "top_k": {"type": "integer", "minimum": 1, "maximum": 10,
@@ -115,13 +175,16 @@ def tool_definitions():
              "If it is below that minimum, call no_claim instead. "
              "Before filing, check cause exclusions and ask delay_reason if relevant and not already stated or asked. "
              "A payment_preference answer does not replace a required eligibility answer. "
-             "For missed connections, identify the late incoming train that caused the missed connection. "
              "First establish whether the trains share a through ticket. Do not transfer a delay between separate "
              "ticket contracts unless the retrieved rules explicitly protect that connection. "
+             "The train on the form is the FIRST late OR CANCELLED train that caused the late arrival: the cancelled "
+             "connecting train when the traveler reached the change station in time for it, otherwise the late incoming "
+             "train; never the replacement train taken afterwards. "
              "Check for acceptance before considering the claim complete.",
              {"company": company,
               "fields": {"type": "object", "additionalProperties": True,
-                         "description": "Field names and values required by this company's get_form result."}},
+                         "description": "Field names and values required by this company's get_form result."},
+              "cause_quote": cause_quote, "ticket_quote": ticket_quote},
              ["company", "fields"]),
         tool("no_claim",
              "Record that no compensation is owed with the company that would receive the claim. "
@@ -144,13 +207,27 @@ def tool_definitions():
               "planned_arrival_train": text("Required for delay_below_threshold: the train whose planned arrival you used."),
               "minimum_payout": {"type": "number", "minimum": 0,
                                  "description": "Required for below_minimum: the rule's minimum payout, in the same currency."},
-              "cause_evidence": text("Required for cause_exclusion: exact words from the request or delay_reason answer establishing the excluded cause. An unknown cause is not evidence.")},
+              "cause_evidence": text("Required for cause_exclusion: exact words from the request or delay_reason answer establishing the excluded cause. An unknown cause is not evidence."),
+              "cause_quote": cause_quote, "ticket_quote": ticket_quote},
              ["company", "reason", "rule"]),
     ]
 
 
 MODEL = "gpt-6-luna"
 MAX_TOOL_RESULT_CHARS = 6000
+MAX_RULE_RESULT_CHARS = 13000   # five passages; rule text is what the decision rests on, so we cut it less
+MAX_FULL_RULES_CHARS = 34000    # the complete rules of a small company
+MAX_MESSAGES_CHARS = 150000     # one model call may carry 200,000 characters; stay well below
+
+# The six companies of the starter code (normalized names). For them we know from the practice set which facts matter.
+KNOWN_COMPANIES = {"sbb", "db", "sncf", "ouigo", "trenitalia", "trenord"}
+# Of these, the companies whose compensation never depended on the cause of the delay.
+NO_CAUSE_COMPANIES = KNOWN_COMPANIES - {"db"}
+# The owners of the rule documents in the starter code. Any other owner is a company we have never seen.
+KNOWN_RULE_OWNERS = KNOWN_COMPANIES | {"eu", "cross-border", "tilo", "tgv lyria"}
+# A generic query, in the four languages, that finds a company's compensation rules when its documents are long.
+GENERIC_RULE_QUERY = ("Entschädigung Verspätung Minuten Prozent Fahrpreis Mindestbetrag Ausschluss Ursache "
+                      "indemnisation retard compensation delay minimum indennizzo ritardo")
 MAX_SECONDS = 150          # the quick score allows 180 s per request
 MAX_CONSECUTIVE_ERRORS = 3
 
@@ -174,7 +251,25 @@ call find_trains, departures or train_stops with a guessed date, and do not scan
 matches the story: the traveler's answer is required evidence for the date."""
 
 # Step 2: find the right form and company (who handles the claim, which fields are needed).
-P_FORMS = "2. list_forms / get_form to see which company handles the claim and the exact fields."
+P_FORMS = """2. The available claim forms are listed in the system note (list_forms was already called). Call get_form for the \
+exact fields before filing.
+Which company gets the claim: never guess it from the train type alone (a Regionalbahn, S-Bahn or regional train is \
+NOT automatically DB, SNCF or Trenitalia). Look at the operator of the traveler's train in the train data. If it is a \
+company other than SBB, DB, SNCF, OUIGO, Trenitalia, Trenord, a system note after the train search names that company \
+and gives its rules: the claim then follows THAT company's rules, which may send it elsewhere depending on the ticket \
+(who sold it, its type or tariff, e.g. a network or regional tariff ticket handled by another company). For trains of \
+the six known railways decide as their rules say (country of the trip, ticket seller); there the operator field can \
+name a partner railway (an ICE inside Germany may show SBB) and does not decide the company by itself."""
+
+# Companies outside the starter code: their own documents decide everything.
+P_UNSEEN_COMPANIES = """2c. Companies you do not know (any company other than SBB, DB, SNCF, OUIGO, Trenitalia, Trenord): assume NOTHING \
+from other railways or from EU law. Their own documents decide, and they can differ a lot: thresholds as low as 10 or \
+15 minutes, fixed amounts instead of percentages, 100% tiers, tiers that depend on the CAUSE (e.g. only or more when \
+the railway is at fault, such as a technical fault or repair on the train), rules by ticket type, their own minimum \
+or maximum. Read their complete rules (search_rules with the company) before any question and before any decision, \
+and apply each condition literally. Never decline with another company's 60-minute threshold. For these companies \
+ask delay_reason before filing AND before no_claim unless the request states the cause, and ask ticket_structure \
+unless the request states the ticket."""
 
 # Step 2a: map the ticket. Delay is measured at the FINAL destination, not at a change station.
 P_TICKET_MAP = """2a. Identify the ticket's origin, FINAL destination and any change stations. A change station is not the ticket \
@@ -192,9 +287,14 @@ on separate ticket B, do not automatically transfer A's delay or the later repla
 the company's rules on separate tickets and missed connections; only apply connection protection when those \
 rules explicitly cover the separate contracts. Otherwise, evaluate A's delay at A's destination and the \
 original train on B independently. An on-time train missed because of a separate-ticket delay is not itself \
-a delayed or cancelled service. Do not ask about the replacement journey when it cannot affect compensation \
-under those rules. When every ticket is ineligible, record no_claim with the responsible company; do not \
-invent a claim merely because the overall personal journey ended late."""
+a delayed or cancelled service. But if the train booked on ticket B was itself CANCELLED (or late), that is ticket B's own \
+disruption: ticket B's delay is the actual arrival minus the cancelled train's planned arrival, and the cancelled train \
+goes on the form. Do not ask about the replacement journey when it cannot affect compensation \
+under those rules. When every ticket is ineligible, record no_claim ONCE with the responsible company; do not \
+invent a claim merely because the overall personal journey ended late. If you file a claim for one ticket, never \
+call no_claim for the other ticket: no_claim is only for requests where nothing at all is owed.
+A request with two trains on the same day in opposite directions (there and back) is a return trip: ask \
+ticket_structure unless the request states the ticket, evaluate each direction on its own delay and its own price, and file one claim per late direction."""
 
 # Step 3: read the rules before asking anything. search_rules is free (not counted in the tool budget).
 # Finds thresholds, percentages, minimum payout and exclusions.
@@ -223,7 +323,11 @@ An unresolved final delay is missing information to investigate, not evidence th
 
 # Step 3b: which questions to ask the traveler, and which not to ask.
 # "I don't know" is final; an unknown cause alone is not grounds for no_claim.
-P_ASK_QUESTIONS = """3b. Ask the traveler for a fact when it (a) feeds your formula, OR (b) decides WHICH company receives the claim, \
+P_ASK_QUESTIONS = """3b. Order: settle the company, the verified delay and the cause BEFORE the price. If the request already states a \
+cause (e.g. people on the track, weather, strike, accident, police, technical fault), search the company's rules for \
+that cause first: if it is excluded there, call no_claim with reason cause_exclusion without asking for the price. \
+ticket_price is the LAST question, asked only when a claim is otherwise payable (or the minimum payout check needs it).
+Ask the traveler for a fact when it (a) feeds your formula, OR (b) decides WHICH company receives the claim, \
 OR (c) decides WHETHER a claim is allowed at all, and the request does not already state it. Typical cases: \
 ticket_price when the verified delay can qualify and compensation is a share of the price or a payable claim's \
 form asks for it; \
@@ -246,13 +350,15 @@ train_after_missed_connection or arrival_time ONLY when the request or the train
 departure_time whenever the request gives neither a planned departure time nor a train number: ask it even if a \
 search shows only one candidate train, because the traveler's answer is what identifies the train; \
 travel_date when the date cannot be worked out. \
-Ask ticket_structure or ticket_seller only for a trip with a change, a cross-border trip, or when the company is \
-unclear: a domestic direct trip on one named train needs neither. \
+Ask ticket_structure (not only ticket_seller) for a trip with a change, a missed or cancelled connection or a return \
+trip, unless the request states it. Ask ticket_structure or ticket_seller for a cross-border trip, when the company \
+is unclear, or when the company's rules depend on the ticket type or seller. A domestic direct trip on one named train \
+of SBB, DB, SNCF, OUIGO, Trenitalia or Trenord needs neither. \
 Questions are limited: ask a missing fact only if its answer can change this decision or is needed for a \
 payable claim. \
 Do not use the extra question allowance as a reason to ask irrelevant questions. Do NOT ask about travel_class, \
-travelcard, reservation, booking_date \
-or payment_preference unless the rule or the form explicitly depends on it. Ask one topic at a time, never the same \
+travelcard, reservation or booking_date unless the rule explicitly depends on it, and NEVER ask payment_preference \
+(choose a money payment on the form yourself). Ask one topic at a time, never the same \
 topic twice, and treat "I don't know." as final. Stop asking once the amount, the company and the eligibility \
 are settled."""
 
@@ -275,7 +381,16 @@ took a later train, its own planned arrival (and its own arr_delay_min) is irrel
 planned 21:15; train taken arrived 23:01 -> final delay 106 min, even though the train taken was only 46 min late \
 against its own timetable. If the traveler only states an arrival time, use that as the ACTUAL arrival and still \
 subtract the missed train's planned arrival. Ask ticket_price and any required cause \
-question if the resulting final delay can qualify. Keep the late incoming train as the train on the claim.
+question if the resulting final delay can qualify.
+The train on the claim is the FIRST late or cancelled train that caused the late arrival. Go through the booked trains \
+in travel order: (a) if the incoming train arrived too late for the connection (its recorded arrival plus the minimum \
+change time is after the connection's planned departure), it is the incoming train; (b) if the incoming train was on \
+time or only a few minutes late so the connection was still reachable, and the booked connecting train was CANCELLED \
+(or itself late), it is that cancelled or late connecting train. It is never the replacement train taken afterwards. \
+A cancelled connection is handled like a missed one: find the cancelled train in the onward search (dep_cancelled or \
+arr_cancelled true, planned departure = the time the traveler names), take ITS planned arrival as the planned arrival, \
+and the final delay is the actual arrival minus that. A cancelled booked train is a strong sign that a claim is owed; \
+do not call no_claim before computing this final delay.
 For a direct trip with a recorded arrival at the ticket destination, do not ask arrival_time to confirm or \
 override it, even if the traveler estimated a different delay. If the train identity is genuinely uncertain, \
 resolve the identity with date, route and planned departure searches rather than asking for a remembered arrival. \
@@ -318,8 +433,9 @@ amount are already known. Asking payment_preference does not satisfy this requir
 # Step 6: file once per company and ticket, with the first late train. If rejected, fix the fields and retry.
 P_FILE_CLAIM = """6. Only if compensation is payable after step 5b, file_claim once per company and ticket, for the total amount, \
 with the exact fields from get_form. \
-The train on the form is the first late or cancelled train that caused the late arrival (for a missed connection, \
-the late incoming train). If the filing is rejected, fix the fields and retry."""
+The train on the form is the first late or cancelled train that caused the late arrival (step 4: the late incoming \
+train, or the cancelled connecting train when the incoming train was on time). If the filing is rejected, fix the \
+fields and retry. If the request states the cause or the ticket, pass the exact words as cause_quote / ticket_quote."""
 
 # Step 7: sanity check before no_claim (wrong date or train?), then record no_claim with the company.
 P_SANITY_CHECK = """7. Before deciding that nothing is owed, check that the data matches the story. If the traveler says the train was \
@@ -335,8 +451,9 @@ after verifying rules and train data."""
 P_FINISH = "8. When every claim is filed and accepted (or no_claim is recorded), reply with one short sentence and no tool call."
 
 # Budget reminder.
-P_BUDGET = """You have at most 20 tool calls (search_rules excluded), so do not waste them. \
-Deadlines and proof are always satisfied."""
+P_BUDGET = """You have at most 20 tool calls (search_rules excluded) and only 15 turns, so do not waste them: put independent \
+calls in the SAME turn (e.g. search_rules together with find_trains or get_form). Ask ask_traveler topics one per \
+turn only when a later question depends on the answer. Deadlines and proof are always satisfied."""
 
 SYSTEM_PROMPT = "\n".join([
     P_ROLE,
@@ -345,6 +462,7 @@ SYSTEM_PROMPT = "\n".join([
     P_EXTRACT_FACTS,
     P_TRAVEL_DATE,
     P_FORMS,
+    P_UNSEEN_COMPANIES,
     P_TICKET_MAP,
     P_SEPARATE_TICKETS,
     P_SEARCH_RULES,
@@ -362,13 +480,13 @@ SYSTEM_PROMPT = "\n".join([
 ])
 
 
-def _clip(result):
+def _clip(result, limit=MAX_TOOL_RESULT_CHARS):
     # Turn a tool result into JSON text for the model.
     # ensure_ascii=False keeps German/French/Italian letters readable; default=str avoids crashes on odd types.
     text = json.dumps(result, ensure_ascii=False, default=str)
     # Cut very long results: every character costs input tokens, and the run has a small cost cap.
-    if len(text) > MAX_TOOL_RESULT_CHARS:
-        text = text[:MAX_TOOL_RESULT_CHARS] + "...[truncated]"
+    if len(text) > limit:
+        text = text[:limit] + "...[truncated]"
     return text
 
 
@@ -429,6 +547,173 @@ def validate_no_claim(args, state):
     return None
 
 
+# ======================================================
+# CHECKS IN CODE (they do not depend on the model's care)
+# ======================================================
+
+NO_MORE_ANSWERS = "The traveler does not answer any more questions."
+SYSTEM_NOTE = "[Note from the system, not from the traveler]\n"
+
+
+def request_times(text):
+    """The clock times the traveler names, as a set of 'HH:MM' (e.g. '6:15', '12h20', '18.02 Uhr').
+    Two or more times usually mean two or more trains: a change, a missed connection or a return trip."""
+    times = set()
+    for h, m in re.findall(r"(?<![\d:.,])([01]?\d|2[0-3])\s?[:hH]\s?([0-5]\d)(?![\d:])", text):
+        times.add(f"{int(h):02d}:{m}")
+    for h, m in re.findall(r"(?<![\d:.,])([01]?\d|2[0-3])\.([0-5]\d)\s?Uhr", text):
+        times.add(f"{int(h):02d}:{m}")
+    return times
+
+
+def _quote_ok(quote, state):
+    """True if the model's quote really is in the traveler's request (so it cannot invent a stated fact)."""
+    if not isinstance(quote, str):
+        return False
+    quote = " ".join(_fold(quote).split())
+    return len(quote) >= 4 and quote in state["request_folded"]
+
+
+def remember_trains(name, result, state):
+    """Keep every train that a train tool returned: its names, its operator, and the planned departure times at
+    which it was cancelled. Returns the operators in this result."""
+    operators = []
+    rows = result.get("trains") or result.get("departures") or []
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict) or not row.get("train_id"):
+            continue
+        train = " ".join(str(row.get("train", "")).casefold().split())
+        number = train.split(" ")[-1] if train else ""
+        line = " ".join(str(row.get("line") or "").casefold().split())
+        entry = state["trains"].setdefault(row["train_id"], {
+            "train": row.get("train"), "train_id": row["train_id"], "cancelled_at": set(),
+            "keys": {k for k in (train, number, row["train_id"].casefold(),
+                                 f"{line} {train}".strip(), f"{line} {number}".strip()) if k}})
+        # find_trains / departures rows describe one stop pair; train_stops rows hold a list of stops
+        for stop in [row] + [x for x in row.get("stops", []) if isinstance(x, dict)]:
+            if stop.get("dep_cancelled") or stop.get("arr_cancelled"):
+                planned = str(stop.get("dep_planned") or "")
+                if len(planned) >= 16:
+                    entry["cancelled_at"].add(planned[11:16])
+        if row.get("operator") and row["operator"] not in operators:
+            operators.append(row["operator"])
+    return operators
+
+
+def cancelled_booked_trains(state):
+    """Trains that were cancelled at a departure time the traveler names: most likely the booked train that failed."""
+    return [t for t in state["trains"].values() if t["cancelled_at"] & state["times"]]
+
+
+def operator_note(tools, state, operators, attach_rules):
+    """After a train search: tell the model which company's rules and form belong to each new operator, and for a
+    company outside the starter code attach its rules right away (complete if small), saving a search turn."""
+    index = rule_index(tools)
+    lines, attachments = [], []
+    for operator in operators[:8]:
+        if operator in state["operators"]:
+            continue
+        company = resolve_rule_company(tools, operator)
+        state["operators"][operator] = company
+        # Say nothing about the starter-set companies: the operator field can name a partner railway (an ICE inside
+        # Germany may show SBB), so for them the operator alone must not steer the claim.
+        if company is None or company in KNOWN_RULE_OWNERS:
+            continue
+        name = index.company_names[company]
+        has_form = _fold(name).strip() in state["forms"]
+        lines.append(f"- operator '{operator}': a company outside the starter set. Its rules are under '{name}'; "
+                     + (f"it has its own claim form '{name}'." if has_form else "it has no claim form under this name, so read the rules for who handles its claims."))
+        unseen = company not in KNOWN_RULE_OWNERS
+        if unseen and attach_rules and company not in state["rules_attached"] and len(state["rules_attached"]) < 2:
+            state["rules_attached"].add(company)
+            state["rules_read"] = True
+            full = index.full_text(company)
+            if full is not None and len(full) <= MAX_FULL_RULES_CHARS:
+                state["rules_given"].add(company)
+                attachments.append(f"COMPLETE rule documents of '{name}' (a company outside the starter set: apply these "
+                                   f"rules literally, not another railway's):\n{full}")
+            else:
+                passages = index.search(GENERIC_RULE_QUERY, company=name, top_k=5)
+                attachments.append(f"Rule passages of '{name}' (a company outside the starter set; its documents are long, "
+                                   f"so search_rules with company='{name}' for more):\n" + _clip(passages, MAX_RULE_RESULT_CHARS))
+    if not lines:
+        return None
+    return ("Train operators in this result that are NOT one of SBB, DB, SNCF, OUIGO, Trenitalia, Trenord. If the "
+            "traveler's train is one of theirs, the claim follows THEIR rules (which may still send it to another "
+            "company depending on the ticket):\n" + "\n".join(lines)
+            + ("\n\n" + "\n\n".join(attachments) if attachments else ""))
+
+
+def prefiling_problem(name, args, state):
+    """Facts that must be asked (or be stated in the request) before file_claim or no_claim. Returns a message for the
+    model, or None when the call may go ahead. Each check fires at most twice, so it can never block a request."""
+    if state["questions_closed"]:
+        return None
+    company = _fold(str(args.get("company", ""))).strip()
+    unseen = company not in KNOWN_COMPANIES
+    asked = state["answers"]
+    action = "filed" if name == "file_claim" else "recorded"
+
+    # No decision without the rules: thresholds, percentages and the minimum payout come from the documents.
+    if not state["rules_read"] and state["gates"]["rules"] < 1:
+        state["gates"]["rules"] += 1
+        return (f"Not {action} yet: you have not read this company's rules in this request. Call search_rules with the "
+                "company for its delay thresholds, percentages, minimum payout and exclusions, compare the verified "
+                "delay with them, then decide again.")
+
+    # The cause of the delay: needed for a DB claim and for anything with a company we have never seen.
+    if name == "file_claim":
+        need_cause = company not in NO_CAUSE_COMPANIES
+    else:
+        need_cause = unseen and args.get("reason") != "cause_exclusion"
+    if (need_cause and "delay_reason" not in asked and not _quote_ok(args.get("cause_quote"), state)
+            and state["gates"]["cause"] < 2):
+        state["gates"]["cause"] += 1
+        return (f"Not {action} yet: the cause of the delay is neither asked nor quoted from the request. If the request "
+                "itself states the cause, repeat this call with cause_quote = its exact words. Otherwise call "
+                "ask_traveler(delay_reason), check the answer against this company's rules, then decide again.")
+
+    # The ticket: needed when the request has several trains, and for a company we have never seen.
+    several_trains = len(state["times"]) >= 2
+    ticket_known = ("ticket_structure" in asked or ("ticket_seller" in asked and not several_trains)
+                    or _quote_ok(args.get("ticket_quote"), state))
+    if (unseen or several_trains) and not ticket_known and state["gates"]["ticket"] < 2:
+        state["gates"]["ticket"] += 1
+        return (f"Not {action} yet: the ticket (one through/return ticket or separate tickets, its type, where bought) "
+                "is neither asked nor quoted from the request. If the request itself states it (e.g. 'one ticket for the "
+                "whole trip', 'two separate tickets', 'a single ticket', 'return ticket'), repeat this call with "
+                "ticket_quote = its exact words. Otherwise call ask_traveler(ticket_structure), apply the answer "
+                "(company, ticket boundaries, price), then decide again.")
+    return None
+
+
+def cancelled_train_problem(name, args, state):
+    """When the traveler names a train that our searches show as cancelled, make the model face ruling R23 once:
+    the cancelled train is usually the train of the claim, and a reason to compute the final delay before declining."""
+    candidates = cancelled_booked_trains(state)
+    if not candidates or state["gates"]["cancelled"]:
+        return None
+    listing = "; ".join(f"{t['train']} (cancelled at its planned departure {', '.join(sorted(t['cancelled_at'] & state['times']))}, "
+                        f"train_id {t['train_id']})" for t in candidates[:3])
+    if name == "no_claim":
+        state["gates"]["cancelled"] = True
+        return ("Not recorded yet. A train the traveler names was CANCELLED: " + listing + ". The final delay is the "
+                "actual arrival at the ticket's destination minus the planned arrival of that cancelled train. Compute it "
+                "and file a claim if it reaches a threshold; repeat no_claim only if it truly does not.")
+    form_fields = state["train_fields"].get(_fold(str(args.get("company", ""))).strip(), [])
+    fields = args.get("fields") if isinstance(args.get("fields"), dict) else {}
+    values = [" ".join(str(fields[f]).casefold().split()) for f in form_fields if f in fields]
+    if not values or any(v in t["keys"] for v in values for t in candidates):
+        return None     # no train field known, or the claim already names the cancelled train
+    state["gates"]["cancelled"] = True
+    return ("Not filed yet: check the train on the form (the FIRST late or cancelled train that caused the late arrival). "
+            "A train the traveler names was CANCELLED: " + listing + ". If the traveler reached that station in time for "
+            "it (the incoming train's recorded arrival plus the minimum change time is not after its planned departure), "
+            "the cancelled train goes on the form, not the incoming train and never the replacement train. Keep the "
+            "incoming train only if it arrived too late for that connection anyway. The planned arrival is the "
+            "cancelled train's. Call file_claim again with the right train.")
+
+
 def dispatch(call, tools, state):
     """
     Run one model tool call and return a JSON-able result
@@ -450,8 +735,9 @@ def dispatch(call, tools, state):
         # Rule search runs on our own local index. 
         # It is free: it does not use the 20 tool calls.
         if name == "search_rules":
+            state["rules_read"] = True
             return search_rules(tools, args.get("query", ""), company=args.get("company"),
-                                top_k=int(args.get("top_k") or 5))
+                                top_k=int(args.get("top_k") or 5), state=state)
 
         # never ask the same topic twice (it costs points)
         if name == "ask_traveler":
@@ -459,7 +745,17 @@ def dispatch(call, tools, state):
             if topic in state["answers"]:
                 # Reuse the earlier answer without calling the tool again
                 return state["answers"][topic] + " (already asked; same answer)"
+            # The payment form is not scored, so this question can only use up the question allowance.
+            if topic == "payment_preference":
+                return ("Not asked (it does not affect the claim). Use the form's value for a money payment "
+                        "(bank transfer / refund) if it has one, otherwise any allowed value.")
+            # Once the traveler stops answering, every further question only costs points: do not send it.
+            if state["questions_closed"]:
+                return NO_MORE_ANSWERS + " Decide with what you have."
             result = tools.ask_traveler(topic)
+            if result == NO_MORE_ANSWERS:
+                state["questions_closed"] = True
+                return result + " Decide with what you have."
             # Remember good answers for later repeats
             if not _is_error(result):
                 state["answers"][topic] = result if isinstance(result, str) else json.dumps(result)
@@ -469,12 +765,28 @@ def dispatch(call, tools, state):
         # Only these names are allowed, so the model cannot call anything else.
         if name in ("departures", "find_trains", "train_stops", "list_forms", "get_form",
                     "file_claim", "no_claim"):
+            if name in ("file_claim", "no_claim"):
+                # A no_claim next to a claim, or a second no_claim, can only lose points (0.5 each).
+                if name == "no_claim" and state["claims"] > 0:
+                    return {"status": "not_recorded", "note": "A claim is already filed in this request, so no_claim "
+                            "must not be called (it is only for requests where nothing at all is owed). Finish."}
+                if name == "no_claim" and state["no_claims"] > 0:
+                    return {"status": "not_recorded", "note": "no_claim is already recorded for this request. Finish."}
+                # Our own checks cost no tool call. Skip them when too few turns are left to ask and decide again.
+                left = tools.budget()
+                if left.get("model_calls_left", 15) >= 2 and left.get("tool_calls_left", 20) >= 3:
+                    problem = prefiling_problem(name, args, state) or cancelled_train_problem(name, args, state)
+                    if problem:
+                        return {"error": problem, "status": "not_filed" if name == "file_claim" else "not_recorded"}
             if name == "no_claim":
                 problem = validate_no_claim(args, state)
                 if problem:
                     return {"error": problem, "status": "not_recorded"}
                 # These decision fields belong to our wrapper, not the course tool API.
                 args = {"company": args["company"]}
+            if name == "file_claim":
+                # The quotes belong to our wrapper, not the course tool API.
+                args = {"company": args.get("company"), "fields": args.get("fields")}
             # Reading tools give the same answer for the same arguments, so an exact repeat is served from memory:
             # it costs no tool call. (file_claim and no_claim are never repeated this way.)
             key = (name, json.dumps(args, sort_keys=True, default=str))
@@ -488,6 +800,20 @@ def dispatch(call, tools, state):
                 text = json.dumps(result, default=str).lower()
                 if not any(w in text for w in ("reject", "invalid", "not accepted")):
                     state["filed"] += 1
+                    state["claims" if name == "file_claim" else "no_claims"] += 1
+            if not _is_error(result) and isinstance(result, dict):
+                if name == "get_form":
+                    # remember which form fields hold a train, for the cancelled-train check
+                    state["train_fields"][_fold(str(args.get("company", ""))).strip()] = [
+                        f["name"] for f in result.get("fields", []) if isinstance(f, dict) and f.get("type") == "train"]
+                if name in ("departures", "find_trains", "train_stops"):
+                    operators = remember_trains(name, result, state)
+                    try:
+                        note = operator_note(tools, state, operators, attach_rules=name != "departures")
+                    except Exception:
+                        note = None     # a note is a help, never a reason to fail the request
+                    if note:
+                        state["notes"].append(note)
             return result
 
         return {"error": f"unknown tool {name}"}
@@ -593,20 +919,62 @@ def run_agent(request_text, tools):
     ]
     # Add the calendar of the days before the writing day, worked out in code (dates are easy to get wrong).
     note = date_note(request_text)
-    if note:
-        messages.append({"role": "user", "content": "[Note from the system, not from the traveler]\n" + note})
     # get the tool descriptions the model can use
     defs = tool_definitions()
     # Notes for this request: claims filed, answers already given, errors in a row, start time, nudge sent.
     state = {"filed": 0, "answers": {}, "seen": {}, "errors": 0, "start": time.time(), "nudged": False}
     state["request_text"] = request_text
+    state.update({
+        "claims": 0, "no_claims": 0,            # accepted claims and recorded no_claims
+        "request_folded": " ".join(_fold(request_text).split()),
+        "times": request_times(request_text),   # clock times the traveler names
+        "trains": {}, "operators": {},          # trains and operators seen in train searches
+        "forms": set(), "train_fields": {},     # companies with a form; train fields of the forms read
+        "rules_given": set(), "rules_attached": set(),
+        "gates": {"cause": 0, "ticket": 0, "rules": 0, "cancelled": False},
+        "rules_read": False,                    # search_rules was called, or an unseen company's rules were attached
+        "questions_closed": False, "notes": [], "last_call_warned": False,
+    })
+    # Every request needs the list of forms, so we fetch it in code: one tool call, but one model turn saved.
+    try:
+        forms = tools.list_forms()
+        if not _is_error(forms):
+            state["seen"][("list_forms", "{}")] = forms
+            state["forms"] = {_fold(str(f.get("company", ""))).strip() for f in forms.get("forms", [])}
+            note += "\n\nClaim forms available (result of list_forms): " + _clip(forms.get("forms", []), 3000)
+    except Exception:
+        pass
+    # Rule documents of companies that are not in the starter code: name them, so the model knows they exist.
+    try:
+        unseen = [d for d in rule_index(tools).documents if _fold(d["company"]).strip() not in KNOWN_RULE_OWNERS]
+        if unseen:
+            note += ("\n\nRule documents of companies outside the starter set (search them with search_rules and the "
+                     "company name; they can also hold tariff or network rules that decide who handles a claim):\n"
+                     + "\n".join(f"- {d['company']}: {d['title']} ({d['chars']} characters)" for d in unseen[:30]))
+    except Exception:
+        pass
+    messages.append({"role": "user", "content": SYSTEM_NOTE + note})
 
     # Repeat until a stop rule says we are done
     while not should_stop(messages, tools, state):
+        # Near the end of the turn or tool budget with nothing filed: tell the model once to decide now.
+        left = tools.budget()
+        if (state["filed"] == 0 and not state["last_call_warned"]
+                and (left.get("model_calls_left", 15) <= 3 or left.get("tool_calls_left", 20) <= 3)):
+            state["last_call_warned"] = True
+            messages.append({"role": "user", "content": SYSTEM_NOTE +
+                             "You are almost out of turns. Stop searching and asking. Decide with what you have: call "
+                             "get_form now if you have not read the form, then file_claim; or call no_claim if nothing "
+                             "is owed. A request that ends with neither scores nothing."})
         # Ask the model what to do next
         resp = tools.llm(messages, model=MODEL, tools=defs, max_tokens=2000)
         if not isinstance(resp, dict) or "error" in resp:
-            break   # the model call failed: stop
+            # A failed call is often a network hiccup: try again, twice at most in a request, then stop.
+            state["llm_errors"] = state.get("llm_errors", 0) + 1
+            if state["llm_errors"] <= 2:
+                time.sleep(1)
+                continue
+            break
         msg = resp["choices"][0]["message"]
         messages.append(msg)    # unchanged: keeps encrypted_reasoning???
 
@@ -627,7 +995,17 @@ def run_agent(request_text, tools):
             # Count errors in a row: +1 on an error, back to 0 on a success.
             state["errors"] = state["errors"] + 1 if _is_error(result) else 0
             # The tool message must carry the same id as the call it answers.
-            messages.append({"role": "tool", "tool_call_id": call["id"], "content": _clip(result)})
+            # Rule text may be longer than other results; when the conversation is already long, cut everything short.
+            limit = MAX_TOOL_RESULT_CHARS
+            if call.get("function", {}).get("name") == "search_rules":
+                limit = MAX_FULL_RULES_CHARS + 500 if isinstance(result, dict) and "complete_rules" in result else MAX_RULE_RESULT_CHARS
+            if sum(len(str(m.get("content") or "")) for m in messages) > MAX_MESSAGES_CHARS:
+                limit = 1500
+            messages.append({"role": "tool", "tool_call_id": call["id"], "content": _clip(result, limit)})
+        # Notes from our own code (operator -> company, rules of an unseen company) follow the tool results.
+        if state["notes"]:
+            messages.append({"role": "user", "content": SYSTEM_NOTE + "\n\n".join(state["notes"])})
+            state["notes"] = []
 
     # Return the model's last text, only for our own logs (it is not graded)
     last = messages[-1]

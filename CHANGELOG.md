@@ -4,6 +4,70 @@ Newest first.
 
 ---
 
+## 11/11/2026 - Generalize to unseen companies and cancelled connections (checkpoint's hidden-request feedback)
+
+### 1. Wrong train on the claim when a connection was cancelled
+
+**Problem.** Example: *"ICE 12:20 Munich→Stuttgart, on time. My connection at 14:34 was cancelled. I took the 15:36 IC."* The assistant put the first train (ICE 916) or the replacement train on the form. The grader expected the **cancelled** train (710). Ruling R23 says the form gets the *first late or cancelled* train. The first train was on time, so the first failure is the cancelled one.
+
+**Why.** The prompt said *"keep the late incoming train as the train on the claim."* That's right only when the first train was late.
+
+**Solution.**
+- The prompt now says: walk through the trains in order and take the first one that was late or cancelled.
+- In code: after each train search, we remember which trains were cancelled at a time the traveler mentions (here 14:34). If the model then files with a different train, the claim is sent back once with the message "train X was cancelled, it probably belongs on the form."
+
+### 2. `no_claim` for new companies (agilis, Regiobahn) when money was owed
+
+**Problem.** Example: *"agilis train, about 15 minutes late."* The assistant said nothing is owed, but agilis pays from a much shorter delay. The model was applying the habits of DB and EU law (60 minutes) to companies it had never seen.
+
+**Why.** It barely read those companies' rules:
+- `search_rules` returned at most 6,000 characters, roughly two passages.
+- If the model wrote the company name slightly differently (e.g. "agilis Verkehrsgesellschaft"), it got nothing.
+
+**Solution.**
+- When building the index, we keep the **complete text** of every small company's rules (`team/rule_search.py`). The first search for that company returns all of it, so nothing is missed.
+- After a train search, if the train's operator is a company outside the six we know, the code **automatically attaches that company's rules** with a note: "apply these rules, not another railway's."
+- Company names are matched loosely, and operator names like "DB Regio" are resolved too.
+- A new prompt section says unknown companies can have short thresholds, fixed amounts or cause-dependent rules, so read them and don't assume.
+
+### 3. Missing questions (`ticket_structure`, `delay_reason`)
+
+**Problem.** Example: the return-trip requests (TGV there at 6:15, back at 12:18). The claims were right, but the points were lost because the assistant never asked whether it was one ticket or two. In other requests it filed or declined without asking the cause of the delay.
+
+**Why.** The prompt asked for these questions, but the model often forgot them.
+
+**Solution.** A check in code now runs right before `file_claim` or `no_claim`:
+- **Cause:** if the company is DB or a new company and `delay_reason` wasn't asked, the call is sent back with "ask `delay_reason` first."
+- **Ticket:** if the request mentions two or more clock times (a change, connection or return trip) or the company is new, and `ticket_structure` wasn't asked, the call is sent back the same way.
+- **Already stated:** if the traveler already said it (e.g. *"one ticket for the whole trip"*), the model can skip the question by quoting those words. The code checks that the quote really is in the request.
+- Each check fires at most twice, so it can never block a request forever.
+
+### 4. `no_claim` called next to a claim (−0.5 each)
+
+**Problem.** Example: *"Brescia→Roma, missed connection"*. In one run it filed the claim **and** called `no_claim`, losing 0.5.
+
+**Solution.** The code simply refuses `no_claim` once a claim has been accepted, and refuses a second `no_claim`.
+
+### 5. Running out before filing / asking too many questions
+
+**Problem.** Some runs ended with nothing filed. Some asked one question more than allowed (−0.25), e.g. the ÖBB and Düsseldorf requests.
+
+**Solution.**
+- **More turns:** `list_forms` is now called by the code at the start, saving the model one of its 15 turns.
+- **Last-turn warning:** with about 3 turns left and nothing filed, the model is told "decide now."
+- **No wasted questions:**
+  - `payment_preference` is never sent to the traveler. It isn't scored and was eating the question allowance in almost every request.
+  - Once the traveler says "no more questions," the code stops sending questions.
+- **Retries:** if a model call fails on a network error (this happened in practice request P028), it's retried instead of giving up.
+
+### One thing we had to undo
+
+At first we told the model which company owns *every* operator. That broke practice request P037: an ICE inside Germany is listed with operator "SBB" in the data, so the model sent the claim to the SBB form. Now the note appears only for companies **outside** the six known ones.
+
+**Check.** 36/36 on the full practice run, previously 34.5, with no question over the limit (cost $0.075). The new-company fixes were tested only with an invented stub company; they can only be truly tested on the Gradescope quick score.
+
+---
+
 ## 06/11/2026 - Fix P038 missed-connection reference train and validate delay_below_threshold declines
 
 **Proposed commit name.** Fix P038 reference train after a missed connection and validate delay_below_threshold declines.

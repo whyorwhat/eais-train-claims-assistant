@@ -15,7 +15,10 @@ from rank_bm25 import BM25Okapi
 
 
 INDEX_FILE = "rule_index.json"
-INDEX_VERSION = 2
+INDEX_VERSION = 3
+# A company whose rule documents together are at most this long is "small": we keep its full text in the index,
+# so the agent can read ALL of its rules at once instead of a few passages (important for companies we never saw).
+FULL_TEXT_CHARS = 30000
 
 
 def normalize(text):
@@ -78,57 +81,108 @@ def document_chunks(document, size=2400, overlap=400):
         start = boundary + 1 if boundary >= 0 else next_start
 
 
+def build_payload(tools):
+    """
+    Read all documents and cut them into chunks. Returns the index as a dict.
+    A document that cannot be read is skipped: one bad document must not leave us without any index.
+    """
+    listing = tools.list_rule_documents()
+    if "error" in listing:
+        raise ValueError(listing["error"])
+    chunks = []     # all chunks from all docs go into this list
+    documents = []  # one entry per document: metadata, and the full text for small companies
+    for metadata in listing["documents"]:
+        try:
+            document = tools.read_rule_document(metadata["doc_id"])
+            if "error" in document:
+                continue
+            chunks.extend(document_chunks(document))
+            documents.append({key: document[key] for key in ("doc_id", "company", "title", "language")}
+                             | {"chars": len(document["text"]), "text": document["text"]})
+        except Exception:
+            continue
+
+    # total size of each company's documents; only small companies keep their full text
+    totals = {}
+    for d in documents:
+        totals[normalize(d["company"])] = totals.get(normalize(d["company"]), 0) + d["chars"]
+    for d in documents:
+        if totals[normalize(d["company"])] > FULL_TEXT_CHARS:
+            d["text"] = None
+
+    # tokenized corpus (one word list per chunk); rank_bm25 builds idf and lengths from it at load time
+    tokens = [tokenize(c["title"] + " " + c["section"] + " " + c["text"]) for c in chunks]
+    return {"version": INDEX_VERSION,
+            "document_count": len(documents),
+            "documents": documents,
+            "chunks": chunks,
+            "tokens": tokens,
+            }
+
+
 def build_rule_index(tools):
     """
     Read all documents, cut them into chunks, build a lookup table,
     save into JSON file. The generated file will be used for search.
     """
-    # ask the tool layer all documents
-    listing = tools.list_rule_documents()
-    if "error" in listing:
-        raise ValueError(listing["error"])
-    chunks = [] # all chunks from all docs go into this list
-    # for each document
-    for metadata in listing["documents"]:
-        # get the full text
-        document = tools.read_rule_document(metadata["doc_id"])
-        if "error" in document:
-            # Do not silently leave a company out of an apparently valid index.
-            raise ValueError(document["error"])
-        # split the document
-        chunks.extend(document_chunks(document))
-
-    # tokenized corpus (one word list per chunk); rank_bm25 builds idf and lengths from it at load time
-    tokens = [tokenize(c["title"] + " " + c["section"] + " " + c["text"]) for c in chunks]
-
-    payload = {"version": INDEX_VERSION,
-               "document_count": len(listing["documents"]),
-               "chunks": chunks,
-               "tokens": tokens,
-               }
+    payload = build_payload(tools)
     path = Path(tools.cache_dir) / INDEX_FILE
     # Setup is the only place this file is written.
     path.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")   # separators drops spaces to keep file small
 
     # return a summary for analysis
-    return {"documents": payload["document_count"], 
-            "chunks": len(chunks),
+    return {"documents": payload["document_count"],
+            "chunks": len(payload["chunks"]),
             "index_bytes": path.stat().st_size
             }
 
 
 class RuleSearch:
-    def __init__(self, cache_dir):
+    def __init__(self, cache_dir, tools=None):
         """
-        load the index from the cache directory and build the BM25 model from it
+        load the index from the cache directory and build the BM25 model from it.
+        If the file is missing or unreadable (e.g. setup failed) and we have tools, build the index in memory:
+        reading rule documents is free, so a request can still search the rules.
         """
-        payload = json.loads((Path(cache_dir) / INDEX_FILE).read_text(encoding="utf-8"))
-        if payload["version"] != INDEX_VERSION:
-            raise ValueError("Rule index version changed: rerun setup")
+        try:
+            payload = json.loads((Path(cache_dir) / INDEX_FILE).read_text(encoding="utf-8"))
+            if payload["version"] != INDEX_VERSION:
+                raise ValueError("Rule index version changed: rerun setup")
+        except Exception:
+            if tools is None:
+                raise
+            payload = build_payload(tools)
         self.chunks = payload["chunks"]
+        self.documents = payload["documents"]
         self.companies = [normalize(c["company"]) for c in self.chunks]
+        self.company_names = {normalize(d["company"]): d["company"] for d in self.documents}
         # BM25Okapi computes idf, chunk lengths and average length itself
         self.bm25 = BM25Okapi(payload["tokens"], k1=1.5, b=0.75) if self.chunks else None
+
+    def resolve_company(self, name):
+        """The normalized company name in the index that `name` means, or None.
+        Exact match first; then a name that contains the other (e.g. 'agilis Verkehrsgesellschaft' -> 'agilis')."""
+        wanted = normalize(name or "").strip()
+        if not wanted:
+            return None
+        if wanted in self.company_names:
+            return wanted
+        for known in self.company_names:
+            if len(known) >= 3 and (known in wanted or wanted in known):
+                return known
+        return None
+
+    def company_documents(self, company):
+        """All documents of one company (normalized name), in index order."""
+        return [d for d in self.documents if normalize(d["company"]) == company]
+
+    def full_text(self, company):
+        """The complete rule text of a small company, or None if the company is large or unknown."""
+        docs = self.company_documents(company)
+        if not docs or any(d["text"] is None for d in docs):
+            return None
+        return "\n\n".join(f"===== {d['company']} | {d['title']} ({d['doc_id']}) =====\n{d['text']}" for d in docs)
+
 
     def search(self, query, company=None, top_k=5):
         """
@@ -146,7 +200,8 @@ class RuleSearch:
             return []
         scores = np.asarray(self.bm25.get_scores(words), dtype=float)
         if company:
-            wanted = normalize(company)
+            # an unknown company name gives no passages; the caller resolves names first (resolve_company)
+            wanted = self.resolve_company(company) or normalize(company)
             scores = np.where([c == wanted for c in self.companies], scores, 0.0)
         # best first, ties to the lower index; chunks with no match (score <= 0) are dropped
         order = sorted(np.flatnonzero(scores > 0), key=lambda i: (-scores[i], i))
