@@ -4,6 +4,15 @@ Newest first.
 
 ---
 
+## 12/11/2026 - Resolve short station names in code before the train search
+
+**Problem (NT06).** The model often searches with a city name ("Hamburg", "Hannover") and gets `unknown station ...; did you mean: Hannover Hbf, ...`. Each failed call uses one of the 20 tool calls and a model turn, and in the Priya request it was one of the four errors in a row that ended the run.
+
+**Solution.** In `team/system.py`: `resolve_station()` reads `data/stations.csv` (next to `team/`, loaded once, using its `search_keys`) and `dispatch` replaces the station arguments of `find_trains` (`origin`, `destination`) and `departures` (`station`) with the full name before the call. Order: an exact name stays as it is; then "<name> Hbf" (or "HB") if it exists; then the only station whose name starts with the given name. If several stations fit, nothing is guessed and the name goes to the tool unchanged, which answers with its own suggestions. If the file is missing, names are sent unchanged. No model call and no tool call is added. Not done yet: the equal `from_time`/`to_time` window.
+
+
+---
+
 ## 12/11/2026 - Relax the consecutive-error limit from 3 to 6
 
 **Problem (NT06).** DB request (Priya, 19:43 ICE Hamburg-Harburg to Hannover, connection made, EUR 49.90 in the app). We expected `ask_traveler(ticket_structure)` and a `no_claim` for DB. The assistant filed nothing and called no `no_claim`, so the request got 0.

@@ -5,9 +5,11 @@ You write the code of each function below. The two functions that setup() and so
 runs as it is and files no claim. The other two raise NotImplementedError until you write them.
 """
 
+import csv
 import json
 import re
 import time
+from pathlib import Path
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 
@@ -799,6 +801,54 @@ def cancelled_train_problem(name, args, state):
             "cancelled train's. Call file_claim again with the right train.")
 
 
+# ======================================================
+# STATION NAMES: "Hannover" -> "Hannover Hbf" (in code, before the call)
+# ======================================================
+STATIONS_FILE = Path(__file__).resolve().parent.parent / "data" / "stations.csv"
+_station_keys = None      # search key -> set of station names, loaded once
+
+
+def _station_key(text):
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", _fold(str(text))).split())
+
+
+def _load_station_keys():
+    global _station_keys
+    if _station_keys is None:
+        _station_keys = {}
+        try:
+            with open(STATIONS_FILE, encoding="utf-8", newline="") as f:
+                for row in csv.DictReader(f):
+                    for key in (row.get("search_keys") or "").split(";"):
+                        key = key.strip()
+                        if key:
+                            _station_keys.setdefault(key, set()).add(row["station"])
+        except Exception:
+            _station_keys = {}      # no list: the names go to the tool unchanged
+    return _station_keys
+
+
+def resolve_station(name):
+    """The full station name for a short one, or the name unchanged when it is already exact or not clear.
+    Order: an exact name; then '<name> Hbf' (or 'HB'); then the only station whose name starts with it.
+    Several possible stations are never guessed: the tool answers with its own list of suggestions."""
+    keys = _load_station_keys()
+    key = _station_key(name) if isinstance(name, str) else ""
+    if not keys or not key or key in keys:
+        return name
+    for suffix in (" hbf", " hb"):
+        if len(keys.get(key + suffix, ())) == 1:
+            return next(iter(keys[key + suffix]))
+    names = {n for k, found in keys.items() if k.startswith(key + " ") for n in found}
+    return next(iter(names)) if len(names) == 1 else name
+
+
+def resolve_station_args(name, args):
+    """Replace the station arguments of a train search by their full names."""
+    fields = {"find_trains": ("origin", "destination"), "departures": ("station",)}.get(name, ())
+    return {k: resolve_station(v) if k in fields else v for k, v in args.items()}
+
+
 def dispatch(call, tools, state):
     """
     Run one model tool call and return a JSON-able result
@@ -881,6 +931,8 @@ def dispatch(call, tools, state):
             if name == "file_claim":
                 # The quotes belong to our wrapper, not the course tool API.
                 args = {"company": args.get("company"), "fields": args.get("fields")}
+            # A short station name ("Hannover") becomes its full name ("Hannover Hbf") before the call, in code.
+            args = resolve_station_args(name, args)
             # Reading tools give the same answer for the same arguments, so an exact repeat is served from memory:
             # it costs no tool call. (file_claim and no_claim are never repeated this way.)
             key = (name, json.dumps(args, sort_keys=True, default=str))
