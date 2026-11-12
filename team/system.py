@@ -289,7 +289,9 @@ The traveler's approximate delay does not replace the recorded delay. \
 For a missed connection, the train on the claim is the incoming train whose recorded arrival was too late for the \
 connection: search the first leg, and when a system note lists the trains that arrived too late, choose from them \
 (if several fit and the request gives no departure time for that leg, ask departure_time). Never take the first \
-train of a line just because it matches the line number. When the traveler gives a departure time (even a rough \
+train of a line just because it matches the line number. If the traveler names the operator of a train \
+(e.g. "in den cantus", "mit der Regiobahn"), the train of that leg is the one of that operator, and a change only \
+works if the connecting train leaves after the incoming train has arrived. When the traveler gives a departure time (even a rough \
 one like "shortly after half past ten"), search that leg in a window around it and take the train that leaves \
 then; a search window must not end before the time you are looking for."""
 
@@ -949,6 +951,31 @@ def missed_connection_note(result, state):
     return ("Missed connection check (done in code from the train data):\n" + "\n".join(lines)) if lines else None
 
 
+def named_operator_note(result, state):
+    """The traveler may name the operator of a train ("... in den cantus nach Melsungen"). After a train search, list
+    the trains of that operator, so the model takes that train for the leg and not another train that happens to
+    fit the time or the route. Once per list of trains. Returns a hint, or None."""
+    rows = result.get("trains")
+    if not isinstance(rows, list):
+        return None
+    named = [r for r in rows if isinstance(r, dict) and r.get("train_id")
+             and state["operators"].get(r.get("operator")) and state["operators"][r["operator"]] in state["request_folded"]]
+    if not named:
+        return None
+    key = ("named", tuple(r["train_id"] for r in named))
+    if key in state["late_notes"]:
+        return None
+    state["late_notes"].add(key)
+    company = state["operators"][named[0]["operator"]]
+    listing = "; ".join(f"{r.get('train')} (planned {str(r.get('dep_planned'))[11:16]} to {str(r.get('arr_planned'))[11:16]}, "
+                        f"arrival delay {r.get('arr_delay_min')} min)" for r in named[:6])
+    others = [r.get("train") for r in rows if isinstance(r, dict) and r not in named][:4]
+    return (f"The traveler names the operator '{company}'. Its trains in this result: {listing}. The train of that leg is "
+            "one of these (the traveler's own words decide it), not a train of another operator"
+            + (f" such as {', '.join(str(o) for o in others)}" if others else "")
+            + ". Also check that the change is possible: the connecting train leaves AFTER the incoming train arrives.")
+
+
 def station_from_suggestions(wrong, error_text):
     """The tool's "unknown station 'X'; did you mean: A, B, ..." error lists the stations that fit. Pick the one we can
     be sure of: '<X> Hbf' (or 'HB'), else the only suggestion that starts with X. None when it is not clear."""
@@ -1118,6 +1145,9 @@ def dispatch(call, tools, state):
                         late_note = missed_connection_note(result, state)
                         if late_note:
                             state["notes"].append(late_note)
+                    named_note = named_operator_note(result, state)
+                    if named_note:
+                        state["notes"].append(named_note)
             return result
 
         return {"error": f"unknown tool {name}"}

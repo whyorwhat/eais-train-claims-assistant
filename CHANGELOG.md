@@ -4,6 +4,18 @@ Newest first.
 
 ---
 
+## 12/11/2026 - Take the train of the operator that the traveler names
+
+**Problem (NV08).** Petra's request (DB Flexpreis Göttingen to Melsungen EUR 38.40, ICE 15:02 to Kassel-Wilhelmshöhe, "dort in den cantus nach Melsungen umgestiegen", "fast eine Stunde zu spät"). We expected no claim and a `no_claim` for DB. The assistant filed EUR 9.60 on ICE 589 (-0.5 for the claim, and the request got no points).
+
+**Cause.** The search Kassel-Wilhelmshöhe to Melsungen (15:15 to 17:00) returned several trains. The model took RT 20523 (planned 15:23 to 15:52, 68 min late, operator "RT"): it leaves only 2 minutes after the ICE arrives (planned 15:21), so no one can change onto it, and its operator is not the cantus that the traveler named. The traveler's "almost an hour" fits the cantus train, whose delay is below 60 minutes, so nothing is owed. The cantus was in the result (a note about its rules was attached), but nothing linked the traveler's word to that train.
+
+**Solution.** In `team/system.py`: after a train search, `named_operator_note()` finds the trains whose operator maps to a company whose name is in the request ("cantus"), and adds a one-time system note listing them (planned times and arrival delay). It says the train of that leg is one of them and not a train of another operator, and that the connecting train must leave after the incoming train arrives. Step 2a of the prompt says the same. It is a hint, the model decides.
+
+**Check.** Not run, and the explanation above comes from the trace (the result text was cut off), so it is not confirmed. The change is untested; a rerun of this request and a full practice run are needed.
+
+---
+
 ## 12/11/2026 - Use the traveler's departure time to pick the first-leg train after a missed connection
 
 **Problem.** Felix request again (S28 Düsseldorf-Bilk to Düsseldorf Hbf, missed the 10:40 RE 1 to Düren, EinzelTicket NRW EUR 25.80). The company (DB) and the amount (EUR 6.45) were right now, but the claim named train R 77183 and we expected 77185 (-1). The traveler had answered "kurz nach halb elf" for the S28.
