@@ -603,6 +603,9 @@ def remember_trains(name, result, state):
             "train": row.get("train"), "train_id": row["train_id"], "cancelled_at": set(),
             "keys": {k for k in (train, number, row["train_id"].casefold(),
                                  f"{line} {train}".strip(), f"{line} {number}".strip()) if k}})
+        delay = row.get("arr_delay_min")
+        if isinstance(delay, (int, float)) and not isinstance(delay, bool):
+            entry["arr_delay"] = max(entry.get("arr_delay", 0), int(delay))     # for other_company_note()
         # find_trains / departures rows describe one stop pair; train_stops rows hold a list of stops
         for stop in [row] + [x for x in row.get("stops", []) if isinstance(x, dict)]:
             if stop.get("dep_cancelled") or stop.get("arr_cancelled"):
@@ -869,26 +872,25 @@ def resolve_station_args(name, args):
     return {k: resolve_station(v) if k in fields else v for k, v in args.items()}
 
 
-_STATUTORY_HINTS = ("unberuhrt", "zusatzlich", "daneben", "unabhangig", "weitergehende", "unaffected",
-                    "in addition", "additional", "independent of")
+STATUTORY_MINUTES = 60      # the EU rule pays from 60 minutes of delay at the destination
 
 
 def other_company_note(company, state):
-    """Once, after the first claim with a company outside the starter set: its own guarantee can come in addition to
-    the statutory claim with another company (ruling R11). Only a reminder, and only when that company's rules
-    contain wording about other or additional rights."""
+    """Once, after the first claim with a company outside the starter set, when a searched train was at least 60
+    minutes late at its destination: the company's own guarantee can come in addition to the statutory
+    passenger-rights claim with another company (ruling R11). Only a reminder: the model decides."""
     name = _fold(str(company or "")).strip()
     if name in KNOWN_COMPANIES or state["gates"].get("also"):
         return None
-    text = _fold(state.get("rule_text", {}).get(name, ""))
-    if not any(hint in text for hint in _STATUTORY_HINTS):
+    if max((t.get("arr_delay", 0) for t in state["trains"].values()), default=0) < STATUTORY_MINUTES:
         return None
     state["gates"]["also"] = 1
-    return (f"Claim with {company} accepted. A company's own guarantee can come IN ADDITION to the statutory "
-            "passenger-rights claim with another company (one claim per company and ticket). Check once in the "
-            f"rules of {company}, and in DB's rules if the ticket is a German one, whether the statutory rights "
-            "remain or belong to another company. If the same ticket also gives a claim there (own threshold, "
-            "price and form), evaluate it and file it; if not, finish. Do not call no_claim.")
+    return (f"Claim with {company} accepted. A searched train was at least {STATUTORY_MINUTES} minutes late. A company's "
+            "own guarantee can come IN ADDITION to the statutory passenger-rights claim (25% of the price from 60 "
+            "minutes, 50% from 120, with its own minimum) with another company, usually DB for a German trip (one "
+            "claim per company and ticket, same first late train). Check once, in DB's rules and in the rules of "
+            f"{company}, whether the statutory rights remain or belong to another company. If this ticket also "
+            "gives a claim there, get_form for that company and file it; if not, finish. Do not call no_claim.")
 
 
 def _parse_minute(text):

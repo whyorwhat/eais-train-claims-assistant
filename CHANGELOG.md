@@ -4,6 +4,16 @@ Newest first.
 
 ---
 
+## 12/11/2026 - Remind about the statutory claim whenever the delay is 60 minutes or more
+
+**Problem (Y04).** Regiobahn request again (Daniel, VRR EinzelTicket price level C EUR 19.80, 64 min late). We expected two claims: Regiobahn EUR 3.80 and DB EUR 4.95 (25% of 19.80), both on train 77271. The assistant filed only the Regiobahn claim (-1 for the missing DB claim), although in its own text it had worked out "the separate statutory formula would be 25% of 19.80 = 4.95".
+
+**Cause.** The reminder added in "A company's own guarantee can come in addition to the statutory claim" only fired when the company's rules contained words like "unberührt" or "zusätzlich". Those words were not in the Regiobahn text, so after the accepted claim nothing reminded the model, and it finished.
+
+**Solution.** In `team/system.py`: `remember_trains()` now keeps the largest recorded arrival delay of each searched train (`arr_delay`). `other_company_note()` no longer looks for words in the rules: after the first accepted claim with a company outside the starter set, if a searched train was at least 60 minutes late, it adds a one-time system note. The note says that the statutory claim (25% from 60 minutes, 50% from 120, own minimum), usually with DB, can come in addition to the company's own guarantee, with the same first late train. It tells the model to check DB's rules and the company's rules once, to get the form and file that claim if the ticket gives one, and otherwise to finish. A delay under 60 minutes gives no note, so single-claim requests such as AG01 to AG03 (16, 29 and 43 min) are not touched.
+
+---
+
 ## 12/11/2026 - Always ask once for every tier before declining a company outside the starter set
 
 **Problem (AG03).** agilis request (Markus, single ticket EUR 25.60, Ingolstadt to Ulm, 29 min late, technical fault on the train). We expected one claim with agilis for EUR 12.80 (50%) on train 84286. The assistant recorded `no_claim` with the 60 min / 25% scheme (-1 and -0.5). The same failure as AG01 and AG02.
