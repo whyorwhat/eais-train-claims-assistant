@@ -4,6 +4,18 @@ Newest first.
 
 ---
 
+## 12/11/2026 - Find the train that caused a missed connection from the train data
+
+**Problem (Y08).** Felix request (S28 Düsseldorf-Bilk to Düsseldorf Hbf, missed the 10:40 RE 1 to Düren, EinzelTicket NRW EUR 25.80, 60 min late). We expected one claim with DB for EUR 6.45 on train 77185 and a `departure_time` question. The assistant filed with Regiobahn for EUR 6.45 on train R 77177 (-1 for the missing DB claim).
+
+**Cause (train).** The traveler gave no time for the S28. The assistant searched 09:30 to 10:30 and took the first S28, R 77177, which arrived at 09:36 (about 2 min late) and could not have caused the missed 10:40 connection. The late S28 (77185) was never identified, and `departure_time` was not asked.
+
+**Solution.** In `team/system.py`: after each `find_trains`, `missed_connection_note()` takes every clock time of the request as a possible connection. It lists the searched trains whose planned arrival is up to 90 minutes before that time and whose recorded arrival is later than 5 minutes before it. With one such train, the note says it caused the missed connection and goes on the claim. With several, it says not to pick the first and to ask `departure_time` if the request has no departure time for that leg. With none, it says nothing. Step 2a of the prompt now says the same: for a missed connection, take the incoming train that arrived too late, and never the first train of a line only because the line number matches. It is a hint: the model decides.
+
+**Not fixed here.** The company: the assistant filed with Regiobahn although the Regiobahn form does not cover an EinzelTicket NRW (the statutory claim belongs to DB).
+
+---
+
 ## 12/11/2026 - Match short operator codes ("R" to Regiobahn) and say when an operator is unknown
 
 **Problem (Y05).** Leonie request (S28 Wuppertal Hbf to Neuss, missed the RE to Mönchengladbach, VRR EinzelTicket EUR 19.80). We expected one claim with Regiobahn for EUR 3.80 on train 77283 and a `delay_reason` question. The assistant searched DB, VRR and NX rules, called `no_claim` for VRR (rejected, no form) and for DB, and asked 4 questions (limit 3). -1 for the missing Regiobahn claim and -0.5 for the wrong `no_claim`.

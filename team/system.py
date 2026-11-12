@@ -10,7 +10,7 @@ import json
 import re
 import time
 from pathlib import Path
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 
 from rule_search import RuleSearch, build_rule_index as _build_rule_index
@@ -285,7 +285,11 @@ destination. For a through ticket, compensation depends on the arrival delay at 
 delay of the incoming train at the change station. Look up the relevant train and recorded destination arrival \
 using the train tools (see step 4) BEFORE asking \
 ticket_price, delay_reason or payment_preference. Ask only identification facts first if needed to find the train. \
-The traveler's approximate delay does not replace the recorded delay."""
+The traveler's approximate delay does not replace the recorded delay. \
+For a missed connection, the train on the claim is the incoming train whose recorded arrival was too late for the \
+connection: search the first leg, and when a system note lists the trains that arrived too late, choose from them \
+(if several fit and the request gives no departure time for that leg, ask departure_time). Never take the first \
+train of a line just because it matches the line number."""
 
 # Step 2b: separate tickets are separate contracts; one ticket's delay doesn't carry over to the other.
 P_SEPARATE_TICKETS = """2b. Establish ticket boundaries BEFORE combining legs. Separate bookings or explicitly separate tickets are \
@@ -883,6 +887,53 @@ def other_company_note(company, state):
             "price and form), evaluate it and file it; if not, finish. Do not call no_claim.")
 
 
+def _parse_minute(text):
+    """'2026-10-27 09:34' or '2026-10-27 09:36:00' -> datetime, or None."""
+    try:
+        return datetime.strptime(str(text)[:16], "%Y-%m-%d %H:%M")
+    except ValueError:
+        return None
+
+
+def missed_connection_note(result, state):
+    """After a train search: for each clock time in the request that could be a connection (a train leaving after the
+    searched trains' planned arrival, up to 90 minutes later), list the searched trains that arrived too late for
+    it (recorded arrival less than 5 minutes before the connection, or after it). Those are the only trains that
+    can have caused the missed connection (ruling R23). Returns a hint for the model, or None."""
+    rows = result.get("trains")
+    if not isinstance(rows, list):
+        return None
+    lines = []
+    for clock in sorted(state["times"]):
+        hour, minute = int(clock[:2]), int(clock[3:])
+        late = []
+        for row in rows:
+            if not isinstance(row, dict) or row.get("arr_cancelled"):
+                continue
+            planned, recorded = _parse_minute(row.get("arr_planned")), _parse_minute(row.get("arr_recorded"))
+            if planned is None or recorded is None:
+                continue
+            connection = planned.replace(hour=hour, minute=minute)
+            if timedelta(0) < connection - planned <= timedelta(minutes=90) \
+                    and recorded > connection - timedelta(minutes=5):
+                late.append(f"{row.get('train')} (planned arrival {planned:%H:%M}, recorded {recorded:%H:%M}, "
+                            f"{int((recorded - planned).total_seconds() // 60)} min late)")
+        if not late:
+            continue
+        key = (clock, tuple(late))
+        if key in state["late_notes"]:
+            continue
+        state["late_notes"].add(key)
+        if len(late) == 1:
+            lines.append(f"- For the connection at {clock}, the only searched train that arrived too late is {late[0]}. "
+                         "It is the train that caused the missed connection: use it on the claim.")
+        else:
+            lines.append(f"- For the connection at {clock}, these searched trains arrived too late: "
+                         + "; ".join(late) + ". Several fit, so do NOT pick the first: if the request gives no "
+                         "departure time for this leg, ask departure_time to tell which one the traveler took.")
+    return ("Missed connection check (done in code from the train data):\n" + "\n".join(lines)) if lines else None
+
+
 def dispatch(call, tools, state):
     """
     Run one model tool call and return a JSON-able result
@@ -1002,6 +1053,10 @@ def dispatch(call, tools, state):
                         note = None     # a note is a help, never a reason to fail the request
                     if note:
                         state["notes"].append(note)
+                    if name == "find_trains":
+                        late_note = missed_connection_note(result, state)
+                        if late_note:
+                            state["notes"].append(late_note)
             return result
 
         return {"error": f"unknown tool {name}"}
@@ -1119,7 +1174,7 @@ def run_agent(request_text, tools):
         "times": request_times(request_text),   # clock times the traveler names
         "trains": {}, "operators": {},          # trains and operators seen in train searches
         "forms": set(), "train_fields": {},     # companies with a form; train fields of the forms read
-        "rules_given": set(), "rules_attached": set(), "rule_text": {},
+        "rules_given": set(), "rules_attached": set(), "rule_text": {}, "late_notes": set(),
         "gates": {"cause": 0, "ticket": 0, "rules": 0, "cancelled": False, "date": 0},
         "date_named": request_names_trip_day(request_text),   # the request itself says which day the trip was
         "rules_read": False,                    # search_rules was called, or an unseen company's rules were attached
