@@ -4,6 +4,16 @@ Newest first.
 
 ---
 
+## 12/11/2026 - Always ask once for every tier before declining a company outside the starter set
+
+**Problem (AG03).** agilis request (Markus, single ticket EUR 25.60, Ingolstadt to Ulm, 29 min late, technical fault on the train). We expected one claim with agilis for EUR 12.80 (50%) on train 84286. The assistant recorded `no_claim` with the 60 min / 25% scheme (-1 and -0.5). The same failure as AG01 and AG02.
+
+**Cause.** The previous soft check only fired when `lower_threshold_hints()` found a sentence with a number next to a unit of time. It did not fire here, most likely because the tiers sit in a table or list where the unit is in the header, so the decline went through although the agilis rules were attached in full.
+
+**Solution.** In `team/system.py`, `prefiling_problem()`: for `no_claim` with `delay_below_threshold` for a company outside the starter set, the first call is always sent back once (after the cause and ticket checks). The message asks the model to list every tier of the company's own rules (tables, guarantees, extended passenger rights), with its delay limit, amount and conditions (ticket type, cause, price level), to test each against the delay and the cause the traveler gave, never to use DB or EU thresholds, to ask `ticket_price` and file if one applies, and to repeat `no_claim` only if none applies, quoting the lowest tier in `rule`. The passages with shorter periods from `lower_threshold_hints()` are added when found. It fires once per request and the model keeps the decision. It costs one extra model turn on these declines.
+
+---
+
 ## 12/11/2026 - Find the train that caused a missed connection from the train data
 
 **Problem (Y08).** Felix request (S28 Düsseldorf-Bilk to Düsseldorf Hbf, missed the 10:40 RE 1 to Düren, EinzelTicket NRW EUR 25.80, 60 min late). We expected one claim with DB for EUR 6.45 on train 77185 and a `departure_time` question. The assistant filed with Regiobahn for EUR 6.45 on train R 77177 (-1 for the missing DB claim).

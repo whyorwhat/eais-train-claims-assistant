@@ -771,22 +771,26 @@ def prefiling_problem(name, args, state):
                 "whole trip', 'two separate tickets', 'a single ticket', 'return ticket'), repeat this call with "
                 "ticket_quote = its exact words. Otherwise call ask_traveler(ticket_structure), apply the answer "
                 "(company, ticket boundaries, price), then decide again.")
-    # Declining a company we have never seen: its own rules may start paying earlier than the DB/EU thresholds the
-    # model knows. Once, show the passages that name a minute figure at or below the delay, then let the model decide.
+    # Declining a company we have never seen: its own rules may pay earlier or more than the DB/EU thresholds the model
+    # knows (extra tiers, tables, guarantees, tiers that depend on the cause). Once, always: make the model list every
+    # tier and test each one, then let it decide. Passages with a short period are added as help when we find them.
     if (name == "no_claim" and unseen and args.get("reason") == "delay_below_threshold"
             and not state["gates"].get("threshold")):
+        state["gates"]["threshold"] = 1
         try:
             delay = int(Decimal(str(args.get("final_delay_minutes"))))
         except (InvalidOperation, ValueError):
             delay = None
         hints = lower_threshold_hints(company, delay, state) if delay is not None else []
-        if hints:
-            state["gates"]["threshold"] = 1
-            return (f"Not recorded yet: the delay is {delay} min, but this company's own rules mention shorter periods. "
-                    "Do NOT use DB or EU thresholds for it. Re-read these passages and use the company's own tiers "
-                    "(they may depend on the ticket type): " + " | ".join(hints) + " If one of them gives compensation "
-                    "for this delay and ticket, ask ticket_price if the price is unknown and call file_claim; "
-                    "otherwise repeat no_claim and quote the threshold sentence in 'rule'.")
+        cause = state["answers"].get("delay_reason")
+        return (f"Not recorded yet: before declining {args.get('company')}, list EVERY tier in this company's own rules "
+                "(tables, guarantees and extended passenger-rights sections included): its delay limit, its amount or "
+                "percentage, and its conditions (ticket type, cause of the delay, price level). Never use DB or EU "
+                f"thresholds for it. Test each tier against the delay ({delay} min)"
+                + (f" and the cause the traveler gave ({cause})" if cause else "") + ". If one applies, ask ticket_price "
+                "if the price is unknown, then call file_claim. Repeat no_claim only if NO tier applies, and quote the "
+                "lowest tier you found in 'rule'."
+                + (" Passages with shorter periods: " + " | ".join(hints) if hints else ""))
     return None
 
 
