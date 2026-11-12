@@ -4,6 +4,16 @@ Newest first.
 
 ---
 
+## 12/11/2026 - A company's own guarantee can come in addition to the statutory claim
+
+**Problem (Y04).** Regiobahn request (Daniel, VRR EinzelTicket price level C, EUR 19.80, S28 Neuss to Wuppertal, 64 min late). We expected two claims on the same ticket: Regiobahn EUR 3.80 (its punctuality promise) and DB EUR 4.95 (25% of 19.80, statutory passenger rights). The assistant filed only the Regiobahn claim (-1 for the missing DB claim).
+
+**Cause.** The prompt treated the choice of company as either/or ("may send it elsewhere depending on the ticket") and said to assume nothing from EU law for companies outside the starter set, so the model never asked whether another company also owed money for the same ticket. Ruling R11 allows one claim per company and ticket. After the first accepted claim the code let the run finish.
+
+**Solution.** In `team/system.py`: (1) the prompt (steps 2 and 2c) now says that one ticket can give claims with more than one company, that a company's own guarantee can come in addition to the statutory claim with another company such as DB, and that each is evaluated on its own. Step 2c now limits "only their own documents" to thresholds, tiers, amounts and conditions. (2) `other_company_note()` adds a one-time system note after the first accepted `file_claim` for a company outside the starter set, only if its rules contain wording about other or additional rights ("unberührt", "zusätzlich", "in addition", ...). The note tells the model to check once whether the statutory rights remain or belong to another company, and to file that claim too if the same ticket gives one. It is a reminder: it fires once and the model decides.
+
+---
+
 ## 12/11/2026 - Resolve short station names in code before the train search
 
 **Problem (NT06).** The model often searches with a city name ("Hamburg", "Hannover") and gets `unknown station ...; did you mean: Hannover Hbf, ...`. Each failed call uses one of the 20 tool calls and a model turn, and in the Priya request it was one of the four errors in a row that ended the run.

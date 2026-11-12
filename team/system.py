@@ -261,17 +261,23 @@ company other than SBB, DB, SNCF, OUIGO, Trenitalia, Trenord, a system note afte
 and gives its rules: the claim then follows THAT company's rules, which may send it elsewhere depending on the ticket \
 (who sold it, its type or tariff, e.g. a network or regional tariff ticket handled by another company). For trains of \
 the six known railways decide as their rules say (country of the trip, ticket seller); there the operator field can \
-name a partner railway (an ICE inside Germany may show SBB) and does not decide the company by itself."""
+name a partner railway (an ICE inside Germany may show SBB) and does not decide the company by itself.
+One ticket can give claims with MORE THAN ONE company (one claim per company and ticket): a company's own guarantee \
+(e.g. a punctuality promise of a regional operator) can come in addition to the statutory passenger-rights claim with \
+another company such as DB. Check what the rules say about this and evaluate each company on its own."""
 
 # Companies outside the starter code: their own documents decide everything.
-P_UNSEEN_COMPANIES = """2c. Companies you do not know (any company other than SBB, DB, SNCF, OUIGO, Trenitalia, Trenord): assume NOTHING \
-from other railways or from EU law. Their own documents decide, and they can differ a lot: thresholds as low as 10 or \
+P_UNSEEN_COMPANIES = """2c. Companies you do not know (any company other than SBB, DB, SNCF, OUIGO, Trenitalia, Trenord): take their \
+thresholds, tiers, amounts and conditions ONLY from their own documents, never from another railway or from EU law. \
+They can differ a lot: thresholds as low as 10 or \
 15 minutes, fixed amounts instead of percentages, 100% tiers, tiers that depend on the CAUSE (e.g. only or more when \
 the railway is at fault, such as a technical fault or repair on the train), rules by ticket type, their own minimum \
 or maximum. Read their complete rules (search_rules with the company) before any question and before any decision, \
 and apply each condition literally. Never decline with another company's 60-minute threshold. For these companies \
 ask delay_reason before filing AND before no_claim unless the request states the cause, and ask ticket_structure \
-unless the request states the ticket."""
+unless the request states the ticket. Their own guarantee can exist IN ADDITION to the statutory claim: after you \
+handle it, check whether their rules leave statutory rights in place or send them to another company (e.g. DB); \
+if so, that company's claim for the same ticket is evaluated and filed separately, under its own rules."""
 
 # Step 2a: map the ticket. Delay is measured at the FINAL destination, not at a change station.
 P_TICKET_MAP = """2a. Identify the ticket's origin, FINAL destination and any change stations. A change station is not the ticket \
@@ -849,6 +855,28 @@ def resolve_station_args(name, args):
     return {k: resolve_station(v) if k in fields else v for k, v in args.items()}
 
 
+_STATUTORY_HINTS = ("unberuhrt", "zusatzlich", "daneben", "unabhangig", "weitergehende", "unaffected",
+                    "in addition", "additional", "independent of")
+
+
+def other_company_note(company, state):
+    """Once, after the first claim with a company outside the starter set: its own guarantee can come in addition to
+    the statutory claim with another company (ruling R11). Only a reminder, and only when that company's rules
+    contain wording about other or additional rights."""
+    name = _fold(str(company or "")).strip()
+    if name in KNOWN_COMPANIES or state["gates"].get("also"):
+        return None
+    text = _fold(state.get("rule_text", {}).get(name, ""))
+    if not any(hint in text for hint in _STATUTORY_HINTS):
+        return None
+    state["gates"]["also"] = 1
+    return (f"Claim with {company} accepted. A company's own guarantee can come IN ADDITION to the statutory "
+            "passenger-rights claim with another company (one claim per company and ticket). Check once in the "
+            f"rules of {company}, and in DB's rules if the ticket is a German one, whether the statutory rights "
+            "remain or belong to another company. If the same ticket also gives a claim there (own threshold, "
+            "price and form), evaluate it and file it; if not, finish. Do not call no_claim.")
+
+
 def dispatch(call, tools, state):
     """
     Run one model tool call and return a JSON-able result
@@ -947,6 +975,10 @@ def dispatch(call, tools, state):
                 if not any(w in text for w in ("reject", "invalid", "not accepted")):
                     state["filed"] += 1
                     state["claims" if name == "file_claim" else "no_claims"] += 1
+                    if name == "file_claim":
+                        note = other_company_note(args.get("company"), state)
+                        if note:
+                            state["notes"].append(note)
             if name == "search_rules" and not _is_error(result):
                 key_company = _fold(str(args.get("company", ""))).strip()
                 state["rule_text"][key_company] = state["rule_text"].get(key_company, "") + "\n" + json.dumps(
