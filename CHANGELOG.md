@@ -4,6 +4,16 @@ Newest first.
 
 ---
 
+## 12/11/2026 - Soft check before declining a company outside the starter set
+
+**Problem (AG02).** agilis request (single machine ticket, Regensburg to Ingolstadt, about 16 min late, repair on board). We expected one claim of EUR 8.70 on train 84164 and a `ticket_price` question. The assistant recorded `no_claim` (-1 for the missing claim, -0.5 for the wrong `no_claim`).
+
+**Cause.** agilis's complete rules were attached to the conversation, but the model declined with a 60 min threshold ("25% from 60, 50% from 120"), which is the DB/EU scheme, not the company's own. `validate_no_claim` only checks the delay against the threshold the model itself wrote, so the wrong threshold passed.
+
+**Solution.** In `team/system.py`: we keep the rule text of each company outside the starter set (attached rules and `search_rules` results, `state["rule_text"]`). When the model calls `no_claim` with `delay_below_threshold` for such a company, `prefiling_problem` looks in that text for sentences that name a period between 5 minutes and the delay (`lower_threshold_hints`, with `minute_figures()` reading minutes, hours such as "2 hours" or "1,5 Stunden", "eine Stunde", and "Viertelstunde" / "halbe Stunde" in the four languages). If it finds any, it sends the passages back once and tells the model to use the company's own tiers, ask `ticket_price` and file if one applies, or else repeat `no_claim` and quote the threshold. The check is a hint: it fires once, never again, and the model keeps the final decision. It is general and has no company-specific rule.
+
+---
+
 ## 12/11/2026 - Resolve "today" as the trip day in the calendar note
 
 **Problem.** When a traveler says the trip was "today" (heute, aujourd'hui, oggi), the assistant did not turn it into a date.

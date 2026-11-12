@@ -630,6 +630,8 @@ def operator_note(tools, state, operators, attach_rules):
             state["rules_attached"].add(company)
             state["rules_read"] = True
             full = index.full_text(company)
+            if full is not None:
+                state["rule_text"][_fold(name).strip()] = full
             if full is not None and len(full) <= MAX_FULL_RULES_CHARS:
                 state["rules_given"].add(company)
                 attachments.append(f"COMPLETE rule documents of '{name}' (a company outside the starter set: apply these "
@@ -673,6 +675,44 @@ def request_names_trip_day(text):
     return bool(re.search(r"\b\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\b|\b\d{4}-\d{2}-\d{2}\b", folded))
 
 
+_MINUTE_FIGURE = re.compile(r"(\d{1,3})\s*(?:min\b|minuten|minutes|minuti)")
+_HOUR_UNIT = r"(?:h\b|std\b|stunden?|hours?|heures?|ore\b|ora\b)"
+_HOUR_DIGITS = re.compile(r"(\d{1,2}(?:[.,]\d{1,2})?)\s*" + _HOUR_UNIT)
+_NUMBER_WORDS = {"ein": 1, "eine": 1, "einer": 1, "one": 1, "un": 1, "une": 1, "uno": 1, "una": 1, "zwei": 2, "two": 2,
+                 "deux": 2, "due": 2, "drei": 3, "three": 3, "trois": 3, "tre": 3}
+_HOUR_WORDS = re.compile(r"\b(" + "|".join(_NUMBER_WORDS) + r")\s+" + _HOUR_UNIT)
+# Fractions of an hour written as words (no digits), after _fold().
+_HOUR_FRACTIONS = {"dreiviertelstunde": 45, "three quarters of an hour": 45, "trois quarts d'heure": 45,
+                   "viertelstunde": 15, "quarter of an hour": 15, "quart d'heure": 15, "quarto d'ora": 15,
+                   "halbe stunde": 30, "half an hour": 30, "demi-heure": 30, "mezz'ora": 30, "mezzora": 30}
+
+
+def minute_figures(sentence):
+    """All periods a sentence names, in minutes: '15 Minuten', '2 hours', '1,5 Stunden', 'eine Stunde', 'Viertelstunde'."""
+    folded = _fold(sentence)
+    figures = {int(m) for m in _MINUTE_FIGURE.findall(folded)}
+    for m in _HOUR_DIGITS.findall(folded):
+        figures.add(round(float(m.replace(",", ".")) * 60))
+    for m in _HOUR_WORDS.findall(folded):
+        figures.add(_NUMBER_WORDS[m] * 60)
+    figures.update(minutes for word, minutes in _HOUR_FRACTIONS.items() if word in folded)
+    return figures
+
+
+def lower_threshold_hints(company, delay, state):
+    """Soft check against a wrong decline: sentences of this company's own rules (attached or searched) that name a
+    period (minutes or hours) at or below the delay. Only a hint, the model decides; empty when nothing was read."""
+    text = state.get("rule_text", {}).get(_fold(company).strip(), "")
+    text = text.replace("\\n", "\n")      # search results were stored as JSON text
+    hints = []
+    for sentence in re.split(r"(?<=[.!?\n])\s+", text):
+        if any(5 <= f <= delay for f in minute_figures(sentence)):
+            hints.append(" ".join(sentence.split())[:240])
+        if len(hints) >= 4:
+            break
+    return hints
+
+
 def prefiling_problem(name, args, state):
     """Facts that must be asked (or be stated in the request) before file_claim or no_claim. Returns a message for the
     model, or None when the call may go ahead. Each check fires at most twice, so it can never block a request."""
@@ -713,6 +753,22 @@ def prefiling_problem(name, args, state):
                 "whole trip', 'two separate tickets', 'a single ticket', 'return ticket'), repeat this call with "
                 "ticket_quote = its exact words. Otherwise call ask_traveler(ticket_structure), apply the answer "
                 "(company, ticket boundaries, price), then decide again.")
+    # Declining a company we have never seen: its own rules may start paying earlier than the DB/EU thresholds the
+    # model knows. Once, show the passages that name a minute figure at or below the delay, then let the model decide.
+    if (name == "no_claim" and unseen and args.get("reason") == "delay_below_threshold"
+            and not state["gates"].get("threshold")):
+        try:
+            delay = int(Decimal(str(args.get("final_delay_minutes"))))
+        except (InvalidOperation, ValueError):
+            delay = None
+        hints = lower_threshold_hints(company, delay, state) if delay is not None else []
+        if hints:
+            state["gates"]["threshold"] = 1
+            return (f"Not recorded yet: the delay is {delay} min, but this company's own rules mention shorter periods. "
+                    "Do NOT use DB or EU thresholds for it. Re-read these passages and use the company's own tiers "
+                    "(they may depend on the ticket type): " + " | ".join(hints) + " If one of them gives compensation "
+                    "for this delay and ticket, ask ticket_price if the price is unknown and call file_claim; "
+                    "otherwise repeat no_claim and quote the threshold sentence in 'rule'.")
     return None
 
 
@@ -839,6 +895,10 @@ def dispatch(call, tools, state):
                 if not any(w in text for w in ("reject", "invalid", "not accepted")):
                     state["filed"] += 1
                     state["claims" if name == "file_claim" else "no_claims"] += 1
+            if name == "search_rules" and not _is_error(result):
+                key_company = _fold(str(args.get("company", ""))).strip()
+                state["rule_text"][key_company] = state["rule_text"].get(key_company, "") + "\n" + json.dumps(
+                    result, ensure_ascii=False, default=str)
             if not _is_error(result) and isinstance(result, dict):
                 if name == "get_form":
                     # remember which form fields hold a train, for the cancelled-train check
@@ -969,7 +1029,7 @@ def run_agent(request_text, tools):
         "times": request_times(request_text),   # clock times the traveler names
         "trains": {}, "operators": {},          # trains and operators seen in train searches
         "forms": set(), "train_fields": {},     # companies with a form; train fields of the forms read
-        "rules_given": set(), "rules_attached": set(),
+        "rules_given": set(), "rules_attached": set(), "rule_text": {},
         "gates": {"cause": 0, "ticket": 0, "rules": 0, "cancelled": False, "date": 0},
         "date_named": request_names_trip_day(request_text),   # the request itself says which day the trip was
         "rules_read": False,                    # search_rules was called, or an unseen company's rules were attached
