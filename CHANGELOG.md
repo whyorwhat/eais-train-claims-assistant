@@ -4,6 +4,18 @@ Newest first.
 
 ---
 
+## 12/11/2026 - Use the traveler's departure time to pick the first-leg train after a missed connection
+
+**Problem.** Felix request again (S28 Düsseldorf-Bilk to Düsseldorf Hbf, missed the 10:40 RE 1 to Düren, EinzelTicket NRW EUR 25.80). The company (DB) and the amount (EUR 6.45) were right now, but the claim named train R 77183 and we expected 77185 (-1). The traveler had answered "kurz nach halb elf" for the S28.
+
+**Cause.** The first search for the S28 covered 08:00 to 10:30, so S28 trains leaving after 10:30 (the real one, 77185) were not in the result. The missed-connection note then listed only a train from that incomplete result, and after the traveler's answer the model did not search again around 10:30 but kept the last S28 it had found (it even called `train_stops` on 77183).
+
+**Solution.** In `team/system.py`: (1) `missed_connection_note()` now checks the end of the searched window: when the window ends before the connection (here 10:30 before 10:40) it does not name a train, and tells the model that later trains are missing and to search up to the connection time before it decides. (2) After the traveler answers `departure_time`, a system note gives the answer, asks the model to convert it to a clock time and to search that leg again in a window of about 25 minutes around it, taking the train that really leaves then, on the named line. (3) Step 2a of the prompt says the same: use the departure time the traveler gives (even a rough one), and a search window must not end before the time looked for.
+
+**Check.** Not run. The change is untested; a rerun of the Felix request, then a full practice run with the missed-connection requests (e.g. P014 and P038), are needed.
+
+---
+
 ## 12/11/2026 - Repeat a train search with the station that the "unknown station" error suggests
 
 **Problem.** Leonie request (S28 Wuppertal Hbf to Neuss): the model searched "Neuss" and got `unknown station 'Neuss'; did you mean: Neuss Hbf, ...`, so it lost a tool call and a model turn, and the request later ran out of turns. The earlier change "Resolve short station names in code" did not help in the quick score.

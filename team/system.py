@@ -289,7 +289,9 @@ The traveler's approximate delay does not replace the recorded delay. \
 For a missed connection, the train on the claim is the incoming train whose recorded arrival was too late for the \
 connection: search the first leg, and when a system note lists the trains that arrived too late, choose from them \
 (if several fit and the request gives no departure time for that leg, ask departure_time). Never take the first \
-train of a line just because it matches the line number."""
+train of a line just because it matches the line number. When the traveler gives a departure time (even a rough \
+one like "shortly after half past ten"), search that leg in a window around it and take the train that leaves \
+then; a search window must not end before the time you are looking for."""
 
 # Step 2b: separate tickets are separate contracts; one ticket's delay doesn't carry over to the other.
 P_SEPARATE_TICKETS = """2b. Establish ticket boundaries BEFORE combining legs. Separate bookings or explicitly separate tickets are \
@@ -910,6 +912,7 @@ def missed_connection_note(result, state):
     if not isinstance(rows, list):
         return None
     lines = []
+    window_end = _parse_minute(result.get("to"))
     for clock in sorted(state["times"]):
         hour, minute = int(clock[:2]), int(clock[3:])
         late = []
@@ -930,7 +933,13 @@ def missed_connection_note(result, state):
         if key in state["late_notes"]:
             continue
         state["late_notes"].add(key)
-        if len(late) == 1:
+        if window_end is not None and window_end < window_end.replace(hour=hour, minute=minute):
+            # The search stopped before the connection: trains that left later are missing from the result.
+            lines.append(f"- For the connection at {clock}: this search only covers departures until {window_end:%H:%M}, "
+                         "before the connection, so later trains of the first leg are missing. Do NOT choose a train "
+                         f"yet: search the leg up to {clock} (or around the departure time the traveler gives), then "
+                         "decide.")
+        elif len(late) == 1:
             lines.append(f"- For the connection at {clock}, the only searched train that arrived too late is {late[0]}. "
                          "It is the train that caused the missed connection: use it on the claim.")
         else:
@@ -1022,6 +1031,13 @@ def dispatch(call, tools, state):
             # Remember good answers for later repeats
             if not _is_error(result):
                 state["answers"][topic] = result if isinstance(result, str) else json.dumps(result)
+                if topic == "departure_time" and isinstance(result, str):
+                    state["notes"].append(
+                        f"The traveler's answer about the departure time: \"{result}\". Convert it to a clock time "
+                        "('kurz nach halb elf' = a little after 10:30). Search that leg AGAIN in a window of about 25 "
+                        "minutes around it (e.g. 10:25 to 10:50), and take the train that really leaves in that "
+                        "window, on the line the traveler named. Never keep a train from an earlier window only "
+                        "because it was the last one found.")
             return result
 
         # All other tools: call the method with the same name on `tools`, using the model's arguments.
