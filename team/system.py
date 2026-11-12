@@ -245,7 +245,7 @@ Do NOT ask for anything it states."""
 
 # Step 1b: travel date. "Yesterday" etc. is resolved using the calendar note added to the first message.
 P_TRAVEL_DATE = """1b. The travel date: the "Date:" line is the day the traveler WROTE, not the day of the trip. Use the calendar \
-note to turn "yesterday", "the day before yesterday", "on Tuesday" into YYYY-MM-DD. If the request gives no day, \
+note to turn "today" (= the "Date:" line itself), "yesterday", "the day before yesterday", "on Tuesday" into YYYY-MM-DD. If the request gives no day, \
 weekday or date for the trip (only the "Date:" line), your FIRST tool call must be ask_traveler(travel_date). Do not \
 call find_trains, departures or train_stops with a guessed date, and do not scan several days to find a train that \
 matches the story: the traveler's answer is required evidence for the date."""
@@ -936,9 +936,10 @@ def date_note(request_text):
         return ("The request has no writing date. If the traveler gives an explicit date (e.g. '20 October'), "
                 "use it. If the date is relative ('yesterday', 'on Monday') or missing, ask travel_date: do not guess.")
     lines = [f"The request was WRITTEN on {WEEKDAYS[day.weekday()]} {day.isoformat()}. "
-             "This is not the travel date: the trip was earlier. Resolve relative dates with this calendar:"]
-    names = {1: "yesterday", 2: "the day before yesterday"}
-    for back in range(1, 8):
+             "Unless the traveler says the trip was 'today' (heute, aujourd'hui, oggi), the trip was earlier. "
+             "Resolve relative dates with this calendar:"]
+    names = {0: "today, the writing day", 1: "yesterday", 2: "the day before yesterday"}
+    for back in range(0, 8):
         d = day - timedelta(days=back)
         label = names.get(back, f"{back} days earlier")
         lines.append(f"- {WEEKDAYS[d.weekday()]} {d.isoformat()} ({label})")

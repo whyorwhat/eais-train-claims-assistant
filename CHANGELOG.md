@@ -4,6 +4,16 @@ Newest first.
 
 ---
 
+## 12/11/2026 - Resolve "today" as the trip day in the calendar note
+
+**Problem.** When a traveler says the trip was "today" (heute, aujourd'hui, oggi), the assistant did not turn it into a date.
+
+**Cause.** `request_names_trip_day()` already counted "today" as naming the trip day, so no `travel_date` question was forced. But the calendar note given to the model started at yesterday and said the trip "was earlier", so "today" had no date.
+
+**Solution.** In `team/system.py`: `date_note()` now lists today (the "Date:" line itself) as the first calendar entry, and its text says the trip was earlier unless the traveler says "today". Step 1b of the prompt now says "today" means the "Date:" line.
+
+---
+
 ## 11/11/2026 - Ask travel_date before train searches and limit the delay-mismatch rule to unpinned trains
 
 **Problem.** Full run scored 33.5/36 with two failures. P032 (-0.50): the request names no trip day; the model guessed 2026-10-22, scanned 21 and 23 Oct itself, found 16, 12 and 0 min delays and recorded `no_claim` without asking `travel_date`. P039 (0): the traveler gave the date and the 16:31 Intercity; the record shows 51 min (below Trenitalia's 60) against "over an hour" reported. The assistant treated the gap as a mismatch, searched other trains and days, found a different train with 68 min and ended with neither a claim nor a `no_claim`.
