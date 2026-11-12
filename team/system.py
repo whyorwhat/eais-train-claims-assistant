@@ -229,7 +229,7 @@ KNOWN_RULE_OWNERS = KNOWN_COMPANIES | {"eu", "cross-border", "tilo", "tgv lyria"
 GENERIC_RULE_QUERY = ("Entschädigung Verspätung Minuten Prozent Fahrpreis Mindestbetrag Ausschluss Ursache "
                       "indemnisation retard compensation delay minimum indennizzo ritardo")
 MAX_SECONDS = 150          # the quick score allows 180 s per request
-MAX_CONSECUTIVE_ERRORS = 3
+MAX_CONSECUTIVE_ERRORS = 6   # recoverable input errors (unknown station, bad time window) must not end a request
 
 # =============
 # SYSTEM PROMPT

@@ -4,6 +4,17 @@ Newest first.
 
 ---
 
+## 12/11/2026 - Relax the consecutive-error limit from 3 to 6
+
+**Problem (NT06).** DB request (Priya, 19:43 ICE Hamburg-Harburg to Hannover, connection made, EUR 49.90 in the app). We expected `ask_traveler(ticket_structure)` and a `no_claim` for DB. The assistant filed nothing and called no `no_claim`, so the request got 0.
+
+**Cause.** The model made two `find_trains` calls per turn. Both failed with "unknown station 'Hannover'", and after it corrected the name both failed again with "to_time must differ from from_time" (same start and end time). That made four tool errors in a row, `MAX_CONSECUTIVE_ERRORS` was 3, and `should_stop` ended the run before the model could read the rules, ask or decide.
+
+**Solution.** In `team/system.py`, `MAX_CONSECUTIVE_ERRORS` goes from 3 to 6. The other stops (20 tool calls, 15 model calls, `MAX_SECONDS`) are unchanged. Not done yet: fixing the time window and the station name in code, and a nudge before stopping on errors.
+
+
+---
+
 ## 12/11/2026 - Soft check before declining a company outside the starter set
 
 **Problem (AG02).** agilis request (single machine ticket, Regensburg to Ingolstadt, about 16 min late, repair on board). We expected one claim of EUR 8.70 on train 84164 and a `ticket_price` question. The assistant recorded `no_claim` (-1 for the missing claim, -0.5 for the wrong `no_claim`).
