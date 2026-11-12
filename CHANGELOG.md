@@ -10,6 +10,8 @@ Newest first.
 
 **Solution.** In `team/system.py`: `resolve_station()` reads `data/stations.csv` (next to `team/`, loaded once, using its `search_keys`) and `dispatch` replaces the station arguments of `find_trains` (`origin`, `destination`) and `departures` (`station`) with the full name before the call. Order: an exact name stays as it is; then "<name> Hbf" (or "HB") if it exists; then the only station whose name starts with the given name. If several stations fit, nothing is guessed and the name goes to the tool unchanged, which answers with its own suggestions. If the file is missing, names are sent unchanged. No model call and no tool call is added. Not done yet: the equal `from_time`/`to_time` window.
 
+**Practice requests that name a city without "Hbf"** (found by comparing the request texts with `data/stations.csv`; each should now search without a failed call): P002 (Karlsruhe), P003 (Mannheim, Stuttgart), P004 (Ulm; its origin "Stuttgart Hbf" is already exact), P006 (Düsseldorf, Nürnberg), P010 (Mannheim), P028 (Hannover, Düsseldorf), P034 (Kassel), P041 (Mannheim, Stuttgart). Best example: P028, "the 18:31 ICE from Hannover to Düsseldorf", where both stations need resolving. The model may still use a name that is not in the request text, so this list is not complete.
+
 
 ---
 
