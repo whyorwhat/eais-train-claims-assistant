@@ -940,6 +940,43 @@ def missed_connection_note(result, state):
     return ("Missed connection check (done in code from the train data):\n" + "\n".join(lines)) if lines else None
 
 
+def station_from_suggestions(wrong, error_text):
+    """The tool's "unknown station 'X'; did you mean: A, B, ..." error lists the stations that fit. Pick the one we can
+    be sure of: '<X> Hbf' (or 'HB'), else the only suggestion that starts with X. None when it is not clear."""
+    match = re.search(r"unknown station '(.*?)'; did you mean: (.*)$", str(error_text), re.S)
+    if not match:
+        return None
+    key = _station_key(wrong)
+    suggestions = [x.strip() for x in match.group(2).split(",") if x.strip()]
+    for suffix in (" hbf", " hb"):
+        found = [x for x in suggestions if _station_key(x) == key + suffix]
+        if len(found) == 1:
+            return found[0]
+    found = [x for x in suggestions if _station_key(x).startswith(key + " ")]
+    return found[0] if len(found) == 1 else None
+
+
+def retry_unknown_stations(name, args, result, tools):
+    """A train search that failed with "unknown station" is repeated in code with the station the error suggests
+    (at most twice: origin and destination). This costs the repeated tool call but no model turn, and it works when
+    data/stations.csv is not readable (e.g. in the sandbox of the grader)."""
+    for _ in range(2):
+        error = result.get("error") if isinstance(result, dict) else None
+        if not isinstance(error, str) or "unknown station" not in error:
+            break
+        if tools.budget().get("tool_calls_left", 20) < 3:
+            break
+        wrong = re.search(r"unknown station '(.*?)'", error)
+        fixed = station_from_suggestions(wrong.group(1), error) if wrong else None
+        fields = [k for k in ("origin", "destination", "station")
+                  if wrong and isinstance(args.get(k), str) and _station_key(args[k]) == _station_key(wrong.group(1))]
+        if not fixed or not fields:
+            break
+        args = {**args, fields[0]: fixed}
+        result = getattr(tools, name)(**args)
+    return result
+
+
 def dispatch(call, tools, state):
     """
     Run one model tool call and return a JSON-able result
@@ -1030,6 +1067,8 @@ def dispatch(call, tools, state):
             if name not in ("file_claim", "no_claim") and key in state["seen"]:
                 return state["seen"][key]
             result = getattr(tools, name)(**args)
+            if name in ("find_trains", "departures") and _is_error(result):
+                result = retry_unknown_stations(name, args, result, tools)
             if name not in ("file_claim", "no_claim") and not _is_error(result):
                 state["seen"][key] = result   # keep only good results, so an error can be retried
             # Count a filing only if it worked: no error, and no rejection words in the answer.

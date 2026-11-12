@@ -4,6 +4,16 @@ Newest first.
 
 ---
 
+## 12/11/2026 - Repeat a train search with the station that the "unknown station" error suggests
+
+**Problem.** Leonie request (S28 Wuppertal Hbf to Neuss): the model searched "Neuss" and got `unknown station 'Neuss'; did you mean: Neuss Hbf, ...`, so it lost a tool call and a model turn, and the request later ran out of turns. The earlier change "Resolve short station names in code" did not help in the quick score.
+
+**Cause.** That change reads `data/stations.csv` next to `team/`. The grader runs the system in a sandbox that mounts only the system folder, `p2/` and `topics.json` (`p2/isolation.py`), so the file is not readable there and the names went to the tool unchanged.
+
+**Solution.** In `team/system.py`: when `find_trains` or `departures` returns `unknown station 'X'; did you mean: ...`, `retry_unknown_stations()` repeats the call in code with the station that the error suggests: "<X> Hbf" (or "HB") if it is in the suggestions, otherwise the only suggestion that starts with X. If it is not clear, nothing is guessed and the model gets the error as before. At most two repeats (origin and destination), and only with at least 3 tool calls left. It costs the repeated tool call but no model turn, and it needs no file. The `stations.csv` lookup stays as the first step where the file can be read.
+
+---
+
 ## 12/11/2026 - Remind about the statutory claim whenever the delay is 60 minutes or more
 
 **Problem (Y04).** Regiobahn request again (Daniel, VRR EinzelTicket price level C EUR 19.80, 64 min late). We expected two claims: Regiobahn EUR 3.80 and DB EUR 4.95 (25% of 19.80), both on train 77271. The assistant filed only the Regiobahn claim (-1 for the missing DB claim), although in its own text it had worked out "the separate statutory formula would be 25% of 19.80 = 4.95".
