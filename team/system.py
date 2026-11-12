@@ -627,7 +627,13 @@ def operator_note(tools, state, operators, attach_rules):
         state["operators"][operator] = company
         # Say nothing about the starter-set companies: the operator field can name a partner railway (an ICE inside
         # Germany may show SBB), so for them the operator alone must not steer the claim.
-        if company is None or company in KNOWN_RULE_OWNERS:
+        if company is None:
+            # No company with rule documents fits this operator: say so, so the model does not guess one.
+            lines.append(f"- operator '{operator}': matches no company that has rule documents. If, after reading the "
+                         "rules, it is still unclear which company handles the claim, ask ticket_seller (who sold the "
+                         "ticket / which company) instead of guessing.")
+            continue
+        if company in KNOWN_RULE_OWNERS:
             continue
         name = index.company_names[company]
         has_form = _fold(name).strip() in state["forms"]

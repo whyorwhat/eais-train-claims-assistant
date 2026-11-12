@@ -4,6 +4,16 @@ Newest first.
 
 ---
 
+## 12/11/2026 - Match short operator codes ("R" to Regiobahn) and say when an operator is unknown
+
+**Problem (Y05).** Leonie request (S28 Wuppertal Hbf to Neuss, missed the RE to Mönchengladbach, VRR EinzelTicket EUR 19.80). We expected one claim with Regiobahn for EUR 3.80 on train 77283 and a `delay_reason` question. The assistant searched DB, VRR and NX rules, called `no_claim` for VRR (rejected, no form) and for DB, and asked 4 questions (limit 3). -1 for the missing Regiobahn claim and -0.5 for the wrong `no_claim`.
+
+**Cause.** The train data gives the operator as "R". `RuleSearch.resolve_company()` accepted any company whose name contains the text, so "R" matched the first company with an "r" in its name (probably "Cross-border"), a starter-set owner for which the code says nothing. The model never saw a note naming Regiobahn and its rules. Operators that match nothing (e.g. "NX") were skipped silently.
+
+**Solution.** (1) `team/rule_search.py`: for text shorter than 3 characters, `resolve_company()` returns only the one company whose name starts with it ("r" gives Regiobahn, "ag" gives agilis) and None when none or several do. (2) `team/system.py`, `operator_note()`: an operator that matches no company with rule documents now gets a line in the system note saying so, and telling the model to ask `ticket_seller` if it is still unclear which company handles the claim, instead of guessing. There is no topic for the operator itself, so `ticket_seller` is the closest one.
+
+---
+
 ## 12/11/2026 - A company's own guarantee can come in addition to the statutory claim
 
 **Problem (Y04).** Regiobahn request (Daniel, VRR EinzelTicket price level C, EUR 19.80, S28 Neuss to Wuppertal, 64 min late). We expected two claims on the same ticket: Regiobahn EUR 3.80 (its punctuality promise) and DB EUR 4.95 (25% of 19.80, statutory passenger rights). The assistant filed only the Regiobahn claim (-1 for the missing DB claim).

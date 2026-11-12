@@ -167,6 +167,11 @@ class RuleSearch:
             return None
         if wanted in self.company_names:
             return wanted
+        if len(wanted) < 3:
+            # A short operator code ("R", "ag") must not match "any name that contains it" (R is in "cross-border"):
+            # only a company whose name STARTS with it counts, and only when exactly one does.
+            starts = [known for known in self.company_names if known.startswith(wanted)]
+            return starts[0] if len(starts) == 1 else None
         for known in self.company_names:
             if len(known) >= 3 and (known in wanted or wanted in known):
                 return known
